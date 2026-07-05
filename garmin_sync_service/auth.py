@@ -8,6 +8,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -201,6 +202,35 @@ class AccountClient:
         if response.status_code >= 400 or payload.get("ok") is False:
             error = payload.get("error") or {}
             raise AuthError(response.status_code, error.get("message") or payload.get("message") or "account request failed", payload)
+        return payload
+
+    def sso_authorize_url(self, *, state: str, code_challenge: str, redirect_uri: str) -> str:
+        if not self.settings.account_sso_authorize_url:
+            raise AuthError(500, "ACCOUNT_SSO_AUTHORIZE_URL is not configured")
+        params = urlencode({
+            "client_id": self.settings.account_web_client_id,
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        })
+        return f"{self.settings.account_sso_authorize_url}?{params}"
+
+    async def exchange_sso_code(self, *, code: str, code_verifier: str, redirect_uri: str) -> dict[str, Any]:
+        if not self.settings.account_sso_token_url:
+            raise AuthError(500, "ACCOUNT_SSO_TOKEN_URL is not configured")
+        body = {
+            "client_id": self.settings.account_web_client_id,
+            "redirect_uri": redirect_uri,
+            "code": code,
+            "code_verifier": code_verifier,
+        }
+        async with httpx.AsyncClient(timeout=self.settings.request_timeout_seconds) as client:
+            response = await client.post(self.settings.account_sso_token_url, json=body)
+        payload = response.json() if response.content else {}
+        if response.status_code >= 400 or payload.get("ok") is False:
+            error = payload.get("error") or {}
+            raise AuthError(response.status_code, error.get("message") or payload.get("message") or "SSO token exchange failed", payload)
         return payload
 
     async def captcha(self) -> dict[str, Any]:

@@ -16,6 +16,31 @@
 
 公开版本默认使用本地用户名和密码登录，不依赖外部账号系统。
 
+## 当前界面和产品方向
+
+当前 Web 面板已经从简单表格改成更适合日常复盘的可视化工作台。页面按功能拆成
+`/overview`、`/wellness`、`/activities`、`/system`、`/settings`、`/report` 等路径，
+浏览器刷新或直接输入 URL 也能回到对应视图。
+
+设计方向是“个人训练日志 + 新中式数据面板”：用温暖低饱和背景、半透明卡片、
+宋体 / 衬线风格的月份标题、克制的颜色分层和轻量动效，尽量减少滚动和视觉噪音。
+桌面端优先保持大屏密度和完整日历，手机端则使用独立的底部导航和更紧凑的卡片布局。
+
+重点界面：
+
+- 概览页：显示同步时间、邮件时间、系统运行状态、最近 30/60 天跑量、运动类型占比和 AI 状态分析。
+- 健康页：按心肺恢复、睡眠、活动消耗、体成分等类别组织大卡片，体重 / 体脂 / 肌肉量使用更宽的趋势视图，避免图表溢出。
+- 运动页：以月历为核心，周日作为一周第一天；每一天固定大小，最多展示两条运动记录，多出的用 `+N` 表示。训练强度按 AI 输出的心率阈值优先判断，并用不同颜色区分低强度、有氧、节奏、阈值和高强度；长距离训练会额外标记。
+- 分享图：运动月历可以导出为横向图片模板，保留月份统计、训练强度、每日运动、平均配速和 `WXY LAB · Garmin Sync` 页脚，适合复盘或分享。
+- AI 分析：AI 不只输出长段总结，也会输出卡片化 JSON，用于概览页状态卡、日历未来 2-3 天建议、心率阈值划分和训练重点提示。
+
+后续追求：
+
+- 保持隐私优先：运动、健康和体重数据默认保存在本机，登录支持空闲超时和手动退出。
+- 保持轻量：不引入沉重图表库，优先使用 SVG、Canvas 和服务端聚合数据，避免一次加载过多历史记录。
+- 保持可读：邮件正文直接写关键结论，附件只保留必要 CSV/JSON，避免重复发送同一条运动记录。
+- 保持自适应：桌面端、手机竖屏、手机横屏都要能读；空间不足时宁可隐藏次要信息，也不让文字挤出卡片。
+
 ## 目录
 
 ```text
@@ -92,6 +117,8 @@ LOCAL_AUTH_USERNAME=admin
 LOCAL_AUTH_PASSWORD_HASH=replace-with-generated-password-hash
 LOCAL_AUTH_SESSION_SECRET=replace-with-random-session-secret
 LOCAL_AUTH_SESSION_HOURS=12
+SESSION_IDLE_MINUTES=30
+SESSION_MAX_HOURS=12
 ```
 
 生成密码哈希：
@@ -123,20 +150,31 @@ LOCAL_AUTH_SESSION_SECRET=这里填随机字符串
 - 用户名：`LOCAL_AUTH_USERNAME`
 - 密码：生成哈希时输入的密码
 
-### 可选方式：WXY LAB Account V1
+### 可选方式：WXY LAB Account Center
 
-私有部署如果要接入 WXY LAB Account V1，可以改成：
+私有部署如果要接入 WXY LAB Account Center，可以改成：
 
 ```env
 AUTH_PROVIDER=wxylab
 ACCOUNT_AUTH_BASE_URL=https://your-account-service.example.com/api/wxylab/account/v1
+ACCOUNT_SSO_AUTHORIZE_URL=https://your-account-service.example.com/sso/authorize
+ACCOUNT_SSO_TOKEN_URL=https://your-account-service.example.com/sso/token
+ACCOUNT_REDIRECT_URI=https://your-domain.example.com/auth/callback
 ACCOUNT_WEB_CLIENT_ID=garmin-sync-web
 ACCOUNT_SERVICE_CLIENT_ID=garmin-sync-service
 ACCOUNT_CLIENT_SECRET=your-client-secret
 ACCOUNT_ALLOWED_PHONE=your-phone-number
+ACCOUNT_PROFILE_URL=https://your-account-service.example.com/account/profile
 ```
 
-这种模式会走手机号登录，并且只允许 `ACCOUNT_ALLOWED_PHONE` 对应的账号访问。
+这种模式下，Web 登录会走 SSO Authorization Code + PKCE；服务端仍使用
+`garmin-sync-service` 做 token introspection。Garmin Sync 会在回调后校验登录账号手机号，
+仍然只允许 `ACCOUNT_ALLOWED_PHONE` 对应的账号访问。
+
+如果 `ACCOUNT_AUTH_BASE_URL` 形如
+`https://wxylab.ltd/api/wxylab/account/v1`，`ACCOUNT_SSO_AUTHORIZE_URL` 和
+`ACCOUNT_SSO_TOKEN_URL` 可以不填，服务会默认推导为同域名下的 `/sso/authorize` 和
+`/sso/token`。`ACCOUNT_REDIRECT_URI` 不填时会用 `PUBLIC_BASE_URL + /auth/callback`。
 
 ## 配置项目路径
 
@@ -342,7 +380,11 @@ runtime/reports/garmin-daily-2026-06-28/
 - `summary.md`
 - `activity_summary.json`
 - `laps.csv`
-- `records.csv`
+- `km_summary.csv`
+- `segment_summary.csv`
+- `hr_zone_summary.csv`
+- `drift_summary.json`
+- `records.csv`（仅保留在报告目录，不随邮件发送）
 - `health_summary.json`
 - `recent_activities.csv`
 - `daily_distance.csv`
@@ -350,7 +392,7 @@ runtime/reports/garmin-daily-2026-06-28/
 - `sync_result.json`
 - `README_ATTACHMENTS.md`
 
-邮件会尽量把这些文件逐个发出，而不是只发一个压缩包。
+报告目录会保留这些文件，但邮件附件会去重精简，而不是把目录完整挂上去。为避免 Gmail/ChatGPT 无法完整读取过大的采样点表，邮件不直接附带 `records.csv`；`km_summary.csv`、`segment_summary.csv`、`hr_zone_summary.csv` 和 `drift_summary.json` 只会在最新运动记录尚未通过邮件发送过时附带一次。长期趋势、健康和体脂秤数据仍会正常发送。
 
 ## systemd 部署
 

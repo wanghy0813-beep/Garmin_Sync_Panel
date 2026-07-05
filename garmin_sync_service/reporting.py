@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import smtplib
 import shutil
 from datetime import date, datetime
@@ -16,6 +17,70 @@ from .mail_attachments import report_attachments, total_attachment_size
 from .mail_status import load_mail_status, record_mail_sent
 from .microsoft_graph_mail import send_report_via_graph
 from .one_time_prompt import load_one_time_prompt, mark_one_time_prompt_used
+
+FIT_RECORD_FIELDNAMES = [
+    "timestamp",
+    "elapsed_s",
+    "distance_m",
+    "distance_km",
+    "heart_rate",
+    "pace_sec_per_km",
+    "speed_mps",
+    "cadence",
+    "power_w",
+    "altitude_m",
+    "latitude",
+    "longitude",
+    "temperature_c",
+]
+
+KM_SUMMARY_FIELDNAMES = [
+    "km",
+    "distance_km",
+    "duration_s",
+    "pace_s_per_km",
+    "avg_hr",
+    "max_hr",
+    "avg_power",
+    "max_power",
+    "avg_cadence",
+    "avg_temp",
+    "elevation_gain_m",
+]
+
+SEGMENT_SUMMARY_FIELDNAMES = [
+    "segment",
+    "distance_km",
+    "duration_s",
+    "pace_s_per_km",
+    "avg_hr",
+    "calories",
+    "source",
+]
+
+HR_ZONE_FIELDNAMES = ["zone", "hr_min", "hr_max", "time_s", "distance_km", "percent_time"]
+HR_ZONES = [
+    ("Z1", 0, 145),
+    ("Z2", 145, 155),
+    ("Z3", 155, 165),
+    ("Z4", 165, 175),
+    ("Z5", 175, 999),
+]
+
+CORE_MAIL_ATTACHMENT_NAMES = {
+    "health_summary.json",
+    "long_range_activity_daily.csv",
+    "long_range_health_daily.csv",
+    "long_range_period_summary.json",
+    "weight.csv",
+}
+
+LATEST_ACTIVITY_ATTACHMENT_NAMES = {
+    "km_summary.csv",
+    "segment_summary.csv",
+    "hr_zone_summary.csv",
+    "drift_summary.json",
+}
 
 
 def _write_text(path: Path, content: str) -> None:
@@ -44,6 +109,10 @@ def _flatten_activity(activity: dict[str, Any]) -> dict[str, Any]:
         "elevation_gain_m": activity.get("elevation_gain_m"),
         "lap_count": derived.get("lapCount"),
     }
+
+
+def _activity_id(activity: dict[str, Any]) -> str:
+    return str(activity.get("activity_id") or activity.get("activityId") or "")
 
 
 def _csv_from_rows(rows: list[dict[str, Any]], fieldnames: list[str]) -> str:
@@ -82,30 +151,15 @@ def _activity_fit_file(settings: Settings, activity: dict[str, Any]) -> Path | N
     return None
 
 
-def _fit_records_csv(settings: Settings, activity: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    fieldnames = [
-        "timestamp",
-        "elapsed_s",
-        "distance_m",
-        "distance_km",
-        "heart_rate",
-        "pace_sec_per_km",
-        "speed_mps",
-        "cadence",
-        "power_w",
-        "altitude_m",
-        "latitude",
-        "longitude",
-        "temperature_c",
-    ]
+def _fit_record_rows(settings: Settings, activity: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     fit_file = _activity_fit_file(settings, activity)
     if not fit_file:
-        return _csv_from_rows([], fieldnames), {"available": False, "reason": "FIT file not found"}
+        return [], {"available": False, "reason": "FIT file not found"}
     try:
         from fit_tool.fit_file import FitFile
         from fit_tool.profile.messages.record_message import RecordMessage
     except Exception as exc:
-        return _csv_from_rows([], fieldnames), {"available": False, "fitFile": fit_file.name, "reason": f"FIT parser unavailable: {exc}"}
+        return [], {"available": False, "fitFile": fit_file.name, "reason": f"FIT parser unavailable: {exc}"}
 
     rows: list[dict[str, Any]] = []
     previous_logging_disable = logging.root.manager.disable
@@ -147,11 +201,16 @@ def _fit_records_csv(settings: Settings, activity: dict[str, Any]) -> tuple[str,
         fallback_rows, fallback_meta = parse_fit_record_rows(fit_file)
         if fallback_rows:
             fallback_meta["primaryError"] = str(exc)
-            return _csv_from_rows(fallback_rows, fieldnames), fallback_meta
-        return _csv_from_rows([], fieldnames), {"available": False, "fitFile": fit_file.name, "reason": f"FIT parse failed: {exc}; {fallback_meta.get('reason', '')}"}
+            return fallback_rows, fallback_meta
+        return [], {"available": False, "fitFile": fit_file.name, "reason": f"FIT parse failed: {exc}; {fallback_meta.get('reason', '')}"}
     finally:
         logging.disable(previous_logging_disable)
-    return _csv_from_rows(rows, fieldnames), {"available": True, "fitFile": fit_file.name, "records": len(rows)}
+    return rows, {"available": True, "fitFile": fit_file.name, "records": len(rows)}
+
+
+def _fit_records_csv(settings: Settings, activity: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    rows, meta = _fit_record_rows(settings, activity)
+    return _csv_from_rows(rows, FIT_RECORD_FIELDNAMES), meta
 
 
 def _num(value: Any) -> float:
@@ -176,6 +235,239 @@ def _semicircles_to_degrees(value: Any) -> float | str:
     if not parsed:
         return ""
     return round(parsed * (180.0 / 2147483648.0), 7)
+
+
+def _record_float(row: dict[str, Any], key: str) -> float:
+    return _num(row.get(key))
+
+
+def _record_distance_m(row: dict[str, Any]) -> float:
+    return _record_float(row, "distance_m") or _record_float(row, "distance_km") * 1000.0
+
+
+def _record_intervals(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    intervals: list[dict[str, Any]] = []
+    previous: dict[str, Any] | None = None
+    for row in rows:
+        current = {
+            "elapsed_s": _record_float(row, "elapsed_s"),
+            "distance_m": _record_distance_m(row),
+            "altitude_m": _record_float(row, "altitude_m"),
+            "row": row,
+        }
+        if previous is not None:
+            duration_s = max(0.0, current["elapsed_s"] - previous["elapsed_s"])
+            distance_m = max(0.0, current["distance_m"] - previous["distance_m"])
+            if duration_s > 0 or distance_m > 0:
+                intervals.append({
+                    "duration_s": duration_s,
+                    "distance_m": distance_m,
+                    "start_distance_m": previous["distance_m"],
+                    "end_distance_m": current["distance_m"],
+                    "altitude_gain_m": max(0.0, current["altitude_m"] - previous["altitude_m"]) if current["altitude_m"] and previous["altitude_m"] else 0.0,
+                    "row": row,
+                })
+        previous = current
+    return intervals
+
+
+def _weighted_avg(values: list[tuple[float, float]]) -> float | str:
+    usable = [(value, weight if weight > 0 else 1.0) for value, weight in values if value > 0]
+    total_weight = sum(weight for _, weight in usable)
+    if not usable or total_weight <= 0:
+        return ""
+    return round(sum(value * weight for value, weight in usable) / total_weight, 1)
+
+
+def _pace_from(distance_km: float, duration_s: float) -> float | str:
+    if distance_km <= 0 or duration_s <= 0:
+        return ""
+    return round(duration_s / distance_km, 1)
+
+
+def _km_summary_csv(records: list[dict[str, Any]]) -> str:
+    buckets: dict[int, dict[str, Any]] = {}
+    for interval in _record_intervals(records):
+        end_distance = interval["end_distance_m"]
+        km = max(1, int(math.ceil(end_distance / 1000.0))) if end_distance > 0 else 1
+        bucket = buckets.setdefault(km, {
+            "distance_m": 0.0,
+            "duration_s": 0.0,
+            "hr": [],
+            "max_hr": 0.0,
+            "power": [],
+            "max_power": 0.0,
+            "cadence": [],
+            "temperature": [],
+            "elevation_gain_m": 0.0,
+        })
+        row = interval["row"]
+        weight = interval["duration_s"] or interval["distance_m"] or 1.0
+        bucket["distance_m"] += interval["distance_m"]
+        bucket["duration_s"] += interval["duration_s"]
+        bucket["elevation_gain_m"] += interval["altitude_gain_m"]
+        heart_rate = _record_float(row, "heart_rate")
+        power = _record_float(row, "power_w")
+        cadence = _record_float(row, "cadence")
+        temperature = _record_float(row, "temperature_c")
+        bucket["hr"].append((heart_rate, weight))
+        bucket["power"].append((power, weight))
+        bucket["cadence"].append((cadence, weight))
+        bucket["temperature"].append((temperature, weight))
+        bucket["max_hr"] = max(bucket["max_hr"], heart_rate)
+        bucket["max_power"] = max(bucket["max_power"], power)
+
+    rows = []
+    for km, bucket in sorted(buckets.items()):
+        distance_km = bucket["distance_m"] / 1000.0
+        duration_s = bucket["duration_s"]
+        rows.append({
+            "km": km,
+            "distance_km": round(distance_km, 2),
+            "duration_s": round(duration_s, 1),
+            "pace_s_per_km": _pace_from(distance_km, duration_s),
+            "avg_hr": _weighted_avg(bucket["hr"]),
+            "max_hr": int(bucket["max_hr"]) if bucket["max_hr"] else "",
+            "avg_power": _weighted_avg(bucket["power"]),
+            "max_power": int(bucket["max_power"]) if bucket["max_power"] else "",
+            "avg_cadence": _weighted_avg(bucket["cadence"]),
+            "avg_temp": _weighted_avg(bucket["temperature"]),
+            "elevation_gain_m": round(bucket["elevation_gain_m"], 1),
+        })
+    return _csv_from_rows(rows, KM_SUMMARY_FIELDNAMES)
+
+
+def _segment_summary_csv(laps: list[dict[str, Any]], activity: dict[str, Any]) -> str:
+    source_rows = laps or ([activity] if activity else [])
+    rows = []
+    for index, item in enumerate(source_rows, start=1):
+        derived = item.get("derived") or {}
+        distance_m = _num(item.get("distance_m"))
+        duration_s = _num(item.get("duration_s"))
+        distance_km = distance_m / 1000.0
+        rows.append({
+            "segment": item.get("lap_index", index - 1) if laps else "activity",
+            "distance_km": round(distance_km, 2) if distance_km else "",
+            "duration_s": round(duration_s, 1) if duration_s else "",
+            "pace_s_per_km": derived.get("paceSecPerKm") or _pace_from(distance_km, duration_s),
+            "avg_hr": item.get("avg_hr") or "",
+            "calories": item.get("calories") or "",
+            "source": "lap" if laps else "activity",
+        })
+    return _csv_from_rows(rows, SEGMENT_SUMMARY_FIELDNAMES)
+
+
+def _hr_zone_summary_csv(records: list[dict[str, Any]]) -> str:
+    buckets = {
+        name: {"zone": name, "hr_min": hr_min, "hr_max": hr_max, "time_s": 0.0, "distance_km": 0.0}
+        for name, hr_min, hr_max in HR_ZONES
+    }
+    intervals = _record_intervals(records)
+    for interval in intervals:
+        heart_rate = _record_float(interval["row"], "heart_rate")
+        for name, hr_min, hr_max in HR_ZONES:
+            if hr_min <= heart_rate < hr_max:
+                buckets[name]["time_s"] += interval["duration_s"]
+                buckets[name]["distance_km"] += interval["distance_m"] / 1000.0
+                break
+    total_time = sum(bucket["time_s"] for bucket in buckets.values())
+    rows = []
+    for name, _, _ in HR_ZONES:
+        bucket = buckets[name]
+        rows.append({
+            "zone": name,
+            "hr_min": bucket["hr_min"],
+            "hr_max": bucket["hr_max"],
+            "time_s": round(bucket["time_s"], 1),
+            "distance_km": round(bucket["distance_km"], 2),
+            "percent_time": round((bucket["time_s"] / total_time) * 100.0, 1) if total_time else 0,
+        })
+    return _csv_from_rows(rows, HR_ZONE_FIELDNAMES)
+
+
+def _summarize_intervals(intervals: list[dict[str, Any]]) -> dict[str, Any]:
+    distance_km = sum(item["distance_m"] for item in intervals) / 1000.0
+    duration_s = sum(item["duration_s"] for item in intervals)
+    return {
+        "distance_km": round(distance_km, 2),
+        "duration_s": round(duration_s, 1),
+        "pace_s_per_km": _pace_from(distance_km, duration_s),
+        "avg_hr": _weighted_avg([(_record_float(item["row"], "heart_rate"), item["duration_s"]) for item in intervals]),
+        "avg_power": _weighted_avg([(_record_float(item["row"], "power_w"), item["duration_s"]) for item in intervals]),
+    }
+
+
+def _pct_change(first: Any, second: Any) -> float | None:
+    first_num = _num(first)
+    second_num = _num(second)
+    if first_num <= 0 or second_num <= 0:
+        return None
+    return round(((second_num - first_num) / first_num) * 100.0, 1)
+
+
+def _drift_summary(records: list[dict[str, Any]], records_meta: dict[str, Any]) -> dict[str, Any]:
+    intervals = _record_intervals(records)
+    if not intervals:
+        return {"available": False, "reason": "not enough records", "records": records_meta}
+    total_distance = max(item["end_distance_m"] for item in intervals)
+    total_duration = sum(item["duration_s"] for item in intervals)
+    if total_distance > 0:
+        midpoint = total_distance / 2.0
+        first_half = [item for item in intervals if ((item["start_distance_m"] + item["end_distance_m"]) / 2.0) <= midpoint]
+        second_half = [item for item in intervals if ((item["start_distance_m"] + item["end_distance_m"]) / 2.0) > midpoint]
+        split_by = "distance"
+    else:
+        midpoint = total_duration / 2.0
+        elapsed = 0.0
+        first_half = []
+        second_half = []
+        for item in intervals:
+            elapsed += item["duration_s"]
+            (first_half if elapsed <= midpoint else second_half).append(item)
+        split_by = "time"
+    if not first_half or not second_half:
+        return {"available": False, "reason": "not enough split data", "records": records_meta}
+    first = _summarize_intervals(first_half)
+    second = _summarize_intervals(second_half)
+    pace_change = _pct_change(first.get("pace_s_per_km"), second.get("pace_s_per_km"))
+    return {
+        "available": True,
+        "splitBy": split_by,
+        "first_half": first,
+        "second_half": second,
+        "changes": {
+            "heart_rate_drift_pct": _pct_change(first.get("avg_hr"), second.get("avg_hr")),
+            "pace_change_pct": pace_change,
+            "power_change_pct": _pct_change(first.get("avg_power"), second.get("avg_power")),
+            "negative_split": bool(pace_change is not None and pace_change < 0),
+        },
+        "records": records_meta,
+    }
+
+
+def activity_analysis_artifacts(settings: Settings, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        detail = _latest_activity_detail(settings, payload)
+    except Exception:
+        detail = None
+    latest_activity = (detail or {}).get("activity") or ((payload.get("activities") or [None])[0] or {})
+    laps = (detail or {}).get("laps") or []
+    record_rows, records_meta = _fit_record_rows(settings, latest_activity)
+    drift = _drift_summary(record_rows, records_meta)
+    return {
+        "activity": latest_activity,
+        "laps": laps,
+        "records": records_meta,
+        "recordsCsv": _csv_from_rows(record_rows, FIT_RECORD_FIELDNAMES),
+        "aggregateFiles": {
+            "km_summary.csv": _km_summary_csv(record_rows),
+            "segment_summary.csv": _segment_summary_csv(laps, latest_activity),
+            "hr_zone_summary.csv": _hr_zone_summary_csv(record_rows),
+            "drift_summary.json": json.dumps(drift, ensure_ascii=False, indent=2),
+        },
+        "drift": drift,
+        "mailStrategy": "records.csv is kept only in the report directory; GPT/MiMo should use these aggregate files instead of raw records.",
+    }
 
 
 def _health_report_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -248,29 +540,39 @@ def _attachment_readme(records_meta: dict[str, Any], one_time: dict[str, Any] | 
         f"邮件类型：{'更正/补发。本邮件覆盖今天较早发送的 Garmin Daily 数据。' if correction else '常规日报。'}",
         "",
         "本邮件不再使用 zip 压缩包，所有文件均为 ChatGPT 可直接读取的未压缩附件。",
+        "邮件附件会去重精简；报告目录仍保留完整文件供网页下载和排查。",
         "",
         "| 文件 | 作用 | 重要性 |",
         "| --- | --- | --- |",
-        "| activity_summary.json | 最新单次运动总览、派生指标、文件状态 | 必须 |",
-        "| laps.csv | 最新单次运动的分公里/分段数据 | 必须 |",
-        "| records.csv | 最新单次运动从 FIT 解析出的秒级/采样点数据 | 最有价值；若为空请查看解析状态 |",
+        "| km_summary.csv | 最新运动尚未邮件发送过时发送；每公里配速、心率、功率、步频、温度 | 单次运动重点 |",
+        "| segment_summary.csv | 最新运动尚未邮件发送过时发送；训练分段/lap 聚合结构摘要 | 单次运动重点 |",
+        "| hr_zone_summary.csv | 最新运动尚未邮件发送过时发送；心率区间时间、距离、占比 | 单次运动重点 |",
+        "| drift_summary.json | 最新运动尚未邮件发送过时发送；前后半程配速、心率、功率漂移 | 单次运动重点 |",
+        "| activity_summary.json / laps.csv | 报告目录保留，不随邮件发送 | 与正文和聚合文件重复 |",
+        "| records.csv | 最新单次运动从 FIT 解析出的秒级/采样点数据 | 仅保留在报告目录，不随邮件发送 |",
         "| health_summary.json | 近 14 天睡眠、HRV、静息心率、血氧、体重等趋势摘要 | 很重要 |",
-        "| recent_activities.csv | 最近训练记录列表 | 很重要 |",
-        "| daily_distance.csv | 近 14 天每日运动距离趋势 | 很重要 |",
         "| long_range_activity_daily.csv | 近 120 天每日运动聚合数据 | 很重要 |",
         "| long_range_health_daily.csv | 近 120 天每日健康聚合数据 | 很重要 |",
         "| long_range_period_summary.json | 近 120 天周/月汇总和总体趋势 | 很重要 |",
         "| weight.csv | 最近体脂称/体重记录 | 可选 |",
-        "| sync_result.json | 本次同步任务状态 | 可选 |",
+        "| recent_activities.csv / daily_distance.csv / sync_result.json | 报告目录保留，不随邮件发送 | 正文和长期聚合已覆盖 |",
         "| one_time_context.json | 本次个人状态与下次训练计划，仅当你填写临时提示词时存在 | 可选 |",
         "",
         f"records.csv 解析状态：{json.dumps(records_meta, ensure_ascii=False)}",
+        "邮件发送策略：records.csv 太大且 Gmail/GPT 经常无法完整读取；单次运动只发送聚合后的 km/segment/hr-zone/drift 文件。",
         f"临时提示词状态：{'已随本次邮件提供' if one_time.get('prompt') else '无'}",
         "",
     ])
 
 
-def _summary_markdown(payload: dict, sync_result: dict | None, one_time: dict[str, Any] | None = None, correction: bool = False) -> str:
+def _summary_markdown(
+    payload: dict,
+    sync_result: dict | None,
+    one_time: dict[str, Any] | None = None,
+    correction: bool = False,
+    latest_activity_included: bool = False,
+    latest_activity_id: str = "",
+) -> str:
     stats = payload.get("activityStats") or {}
     last7 = stats.get("last7Days") or {}
     last30 = stats.get("last30Days") or {}
@@ -303,9 +605,11 @@ def _summary_markdown(payload: dict, sync_result: dict | None, one_time: dict[st
         f"- Name: {latest_activity.get('name', '')}",
         f"- Type: {latest_activity.get('sport_type', '')}",
         f"- Start: {latest_activity.get('start_time', '')}",
+        f"- Activity ID: {latest_activity_id or _activity_id(latest_activity) or ''}",
         f"- Distance: {round(float(latest_activity.get('distance_m') or 0) / 1000, 2)} km",
         f"- Duration: {round(float(latest_activity.get('duration_s') or 0) / 60, 1)} min",
         f"- Average HR: {latest_activity.get('avg_hr', 0)}",
+        "- 单次运动聚合附件：本条运动尚未邮件发送过，本次附带 km/segment/hr-zone/drift。" if latest_activity_included else "- 单次运动聚合附件：本条运动已随之前邮件发送过，本次不重复附带；历史趋势文件仍正常发送。",
         "",
     ])
     lines.extend([
@@ -329,7 +633,9 @@ def _summary_markdown(payload: dict, sync_result: dict | None, one_time: dict[st
             "",
         ])
     lines.extend([
-        "Use the attached uncompressed JSON/CSV files for detailed analysis. There is no zip archive in this email.",
+        "Use the attached uncompressed JSON/CSV files for detailed analysis. Prefer km_summary.csv, segment_summary.csv, hr_zone_summary.csv, and drift_summary.json over raw records.csv.",
+        "If latest activity aggregate files are absent, the latest activity has already been sent before; use long-range trend files for historical analysis.",
+        "There is no zip archive in this email.",
         "",
     ])
     return "\n".join(lines)
@@ -355,15 +661,44 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
     payload = dashboard_payload(settings, include_long_range=True)
     one_time = load_one_time_prompt(settings)
     mail_one_time = one_time if one_time.get("active") and not one_time.get("mailUsed") else {}
-    summary = _summary_markdown(payload, sync_result, mail_one_time, correction=correction)
-    detail = _latest_activity_detail(settings, payload)
-    latest_activity = (detail or {}).get("activity") or ((payload.get("activities") or [None])[0] or {})
-    records_csv, records_meta = _fit_records_csv(settings, latest_activity)
+    analysis_artifacts = activity_analysis_artifacts(settings, payload)
+    latest_activity = analysis_artifacts["activity"]
+    latest_activity_id = _activity_id(latest_activity)
+    last_sent_activity_id = str((load_mail_status(settings) or {}).get("lastActivityId") or "")
+    latest_activity_included = bool(latest_activity_id and latest_activity_id != last_sent_activity_id)
+    summary = _summary_markdown(
+        payload,
+        sync_result,
+        mail_one_time,
+        correction=correction,
+        latest_activity_included=latest_activity_included,
+        latest_activity_id=latest_activity_id,
+    )
+    laps = analysis_artifacts["laps"]
+    records_meta = analysis_artifacts["records"]
+    records_csv = analysis_artifacts["recordsCsv"]
+    aggregate_names = ["km_summary.csv", "segment_summary.csv", "hr_zone_summary.csv", "drift_summary.json"]
+    activity_summary = {
+        "activity": latest_activity,
+        "laps": laps,
+        "files": {"fitAvailable": bool(records_meta.get("available"))},
+    }
+    activity_summary["recordsSummary"] = {
+        "records": records_meta,
+        "mailStrategy": "latest activity aggregate files are attached only once per activity_id; records.csv is kept in the report directory only.",
+        "aggregates": aggregate_names,
+        "latestActivityIncludedInMail": latest_activity_included,
+        "lastSentActivityId": last_sent_activity_id,
+    }
 
     _write_text(build_dir / "summary.md", summary)
     _write_text(build_dir / "README_ATTACHMENTS.md", _attachment_readme(records_meta, mail_one_time, correction=correction))
-    _write_json(build_dir / "activity_summary.json", detail or {"activity": latest_activity, "laps": [], "files": {"fitAvailable": False}})
-    _write_text(build_dir / "laps.csv", activity_laps_csv((detail or {}).get("laps") or []))
+    _write_json(build_dir / "activity_summary.json", activity_summary)
+    _write_text(build_dir / "laps.csv", activity_laps_csv(laps))
+    _write_text(build_dir / "km_summary.csv", analysis_artifacts["aggregateFiles"]["km_summary.csv"])
+    _write_text(build_dir / "segment_summary.csv", analysis_artifacts["aggregateFiles"]["segment_summary.csv"])
+    _write_text(build_dir / "hr_zone_summary.csv", analysis_artifacts["aggregateFiles"]["hr_zone_summary.csv"])
+    _write_text(build_dir / "drift_summary.json", analysis_artifacts["aggregateFiles"]["drift_summary.json"])
     _write_text(build_dir / "records.csv", records_csv)
     _write_json(build_dir / "health_summary.json", _health_report_payload(payload))
     _write_text(build_dir / "recent_activities.csv", activities_csv(settings))
@@ -391,7 +726,7 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
             "usage": "本文件来自服务器临时提示词。邮件成功发送并且 AI 已使用后，服务器临时状态会自动删除。",
         })
 
-    attachments = [
+    files = [
         {
             "path": str(path),
             "name": path.name,
@@ -401,14 +736,26 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
         for path in sorted(build_dir.iterdir())
         if path.is_file()
     ]
+    attachment_names = set(CORE_MAIL_ATTACHMENT_NAMES)
+    if latest_activity_included:
+        attachment_names.update(LATEST_ACTIVITY_ATTACHMENT_NAMES)
+    if mail_one_time.get("prompt"):
+        attachment_names.add("one_time_context.json")
+    attachments = [item for item in files if item["name"] in attachment_names]
     return {
         "ok": True,
         "path": str(build_dir),
         "name": build_dir.name,
-        "size": sum(item["size"] for item in attachments),
+        "size": sum(item["size"] for item in files),
+        "files": files,
+        "fileCount": len(files),
         "attachments": attachments,
         "attachmentCount": len(attachments),
         "records": records_meta,
+        "latestActivityId": latest_activity_id,
+        "latestActivityIncluded": latest_activity_included,
+        "lastSentActivityId": last_sent_activity_id,
+        "sentActivityId": latest_activity_id if latest_activity_included else "",
         "oneTimePromptIncluded": bool(mail_one_time.get("prompt")),
         "correction": correction,
         "subject": _report_subject(report_date, correction),
@@ -463,6 +810,7 @@ def send_report_email(settings: Settings, report: dict) -> dict:
         total_bytes=total_size,
         subject=str(msg["Subject"]),
         correction=bool(report.get("correction")),
+        activity_id=str(report.get("sentActivityId") or ""),
     )
     if report.get("oneTimePromptIncluded"):
         mark_one_time_prompt_used(settings, "mail")

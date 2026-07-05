@@ -1,14 +1,18 @@
+import csv
 import json
 import sqlite3
 import zipfile
 from datetime import datetime, timedelta
+from io import StringIO
 from types import SimpleNamespace
 from pathlib import Path
 
 from garmin_sync_service import ai_analysis
 from garmin_sync_service import microsoft_graph_mail
+from garmin_sync_service import reporting
+from garmin_sync_service.mail_status import load_mail_status
 from garmin_sync_service.one_time_prompt import load_one_time_prompt, save_one_time_prompt
-from garmin_sync_service.dashboard import activity_bulk_download_archive, activity_detail_payload, activity_download_archive, dashboard_payload
+from garmin_sync_service.dashboard import activity_bulk_download_archive, activity_detail_payload, activity_download_archive, activity_page_payload, dashboard_payload
 from garmin_sync_service.preferences import save_personal_profile, settings_overview
 from garmin_sync_service.reporting import generate_report, send_report_email
 from garmin_sync_service.sync_runner import CommandResult, SyncRunner
@@ -166,9 +170,60 @@ def test_dashboard_and_report_generation(tmp_path):
     assert payload["weight"]["bodyScale"]["latest"]["bodyFatPct"] == 15.2
     assert payload["weight"]["bodyScale"]["latest"]["muscleMassKg"] == 31.4
     assert payload["periodOptions"]["years"]
-    assert payload["selectedRange"]["rangeType"] == "month"
+    assert payload["selectedRange"]["rangeType"] == "recent60"
+    assert payload["selectedRange"]["days"] == 60
+    assert len(payload["activityRange"]["series"]) == 60
     assert payload["activityRange"]["summary"]["periodStart"]
     assert payload["healthRange"]["startDate"] == payload["selectedRange"]["startDate"]
+
+    recent30_payload = dashboard_payload(settings, range_type="recent30")
+    assert recent30_payload["selectedRange"]["label"] == "近 30 天"
+    assert len(recent30_payload["activityRange"]["series"]) == 30
+
+    month_payload = dashboard_payload(settings, range_type="month", year=2026, month=6)
+    assert month_payload["selectedRange"]["startDate"] == "2026-06-01"
+    assert month_payload["selectedRange"]["endDate"] == "2026-06-30"
+    assert len(month_payload["activityRange"]["series"]) == 30
+
+    week_payload = dashboard_payload(settings, range_type="week", week_start="2026-06-21")
+    assert week_payload["selectedRange"]["startDate"] == "2026-06-21"
+    assert week_payload["selectedRange"]["endDate"] == "2026-06-27"
+    assert len(week_payload["activityRange"]["series"]) == 7
+
+    conn = sqlite3.connect(settings.activity_db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO activities VALUES (
+                'a2', 'Evening Run', 'running', '2026-06-24T18:30:00',
+                3000, 1000, 333, 135, 160, 200, 5
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO activities(activity_id, name, sport_type, start_time, distance_m, duration_s, avg_pace_s_per_km, avg_hr, max_hr, calories, elevation_gain_m)
+            VALUES (
+                'a0', 'Previous Month Run', 'running', '2026-05-31T18:30:00',
+                5000, 1600, 320, 140, 162, 300, 8
+            )
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    page_1 = activity_page_payload(settings, range_type="month", year=2026, month=6, limit=1, offset=0)
+    page_2 = activity_page_payload(settings, range_type="month", year=2026, month=6, limit=1, offset=1)
+    assert page_1["total"] == 2
+    assert page_1["hasMore"] is True
+    assert page_1["nextOffset"] == 1
+    assert page_1["activities"][0]["activity_id"] == "a2"
+    assert page_2["hasMore"] is False
+    assert page_2["activities"][0]["activity_id"] == "a1"
+    visible_page = activity_page_payload(settings, range_type="month", year=2026, month=6, start_date="2026-05-31", end_date="2026-07-11", limit=10)
+    assert visible_page["total"] == 3
+    assert visible_page["selectedRange"]["startDate"] == "2026-06-01"
+    assert {item["activity_id"] for item in visible_page["activities"]} == {"a0", "a1", "a2"}
 
     quarter_payload = dashboard_payload(settings, range_type="quarter", year=2026, quarter=2)
     assert quarter_payload["selectedRange"]["label"] == "2026 Q2"
@@ -184,11 +239,16 @@ def test_dashboard_and_report_generation(tmp_path):
     report_path = Path(report["path"])
     assert report_path.exists()
     assert report_path.is_dir()
+    file_names = {item["name"] for item in report["files"]}
     attachment_names = {item["name"] for item in report["attachments"]}
     assert {
         "activity_summary.json",
         "laps.csv",
         "records.csv",
+        "km_summary.csv",
+        "segment_summary.csv",
+        "hr_zone_summary.csv",
+        "drift_summary.json",
         "health_summary.json",
         "recent_activities.csv",
         "daily_distance.csv",
@@ -196,8 +256,14 @@ def test_dashboard_and_report_generation(tmp_path):
         "long_range_health_daily.csv",
         "long_range_period_summary.json",
         "README_ATTACHMENTS.md",
-    }.issubset(attachment_names)
+    }.issubset(file_names)
+    assert {"km_summary.csv", "segment_summary.csv", "hr_zone_summary.csv", "drift_summary.json"}.issubset(attachment_names)
+    assert "records.csv" not in attachment_names
     assert not any(name.endswith(".zip") for name in attachment_names)
+    assert "activity_summary.json" not in attachment_names
+    assert "laps.csv" not in attachment_names
+    assert "summary.md" not in attachment_names
+    assert "README_ATTACHMENTS.md" not in attachment_names
 
 
 def test_send_report_email_skips_when_smtp_not_configured(tmp_path):
@@ -247,13 +313,43 @@ def test_send_report_email_attaches_uncompressed_files(tmp_path, monkeypatch):
 
     assert result["ok"] is True
     assert result["sentAt"]
-    assert "activity_summary.json" in result["attachments"]
+    assert "activity_summary.json" not in result["attachments"]
+    assert "laps.csv" not in result["attachments"]
     assert settings.mail_status_path.exists()
     message = [item[1] for item in sent if item[0] == "message"][0]
     filenames = [part.get_filename() for part in message.iter_attachments()]
-    assert "activity_summary.json" in filenames
-    assert "records.csv" in filenames
+    assert "activity_summary.json" not in filenames
+    assert "laps.csv" not in filenames
+    assert "km_summary.csv" in filenames
+    assert "segment_summary.csv" in filenames
+    assert "hr_zone_summary.csv" in filenames
+    assert "drift_summary.json" in filenames
+    assert "health_summary.json" in filenames
+    assert "long_range_activity_daily.csv" in filenames
+    assert "long_range_health_daily.csv" in filenames
+    assert "long_range_period_summary.json" in filenames
+    assert "records.csv" not in filenames
     assert not any(str(name).endswith(".zip") for name in filenames)
+    assert load_mail_status(settings)["lastActivityId"] == "a1"
+
+
+def test_report_skips_latest_activity_attachments_after_activity_was_sent(tmp_path):
+    settings = settings_for(tmp_path)
+    settings.ensure_dirs()
+    init_activity_db(settings.activity_db_path)
+    settings.mail_status_path.write_text(json.dumps({"lastActivityId": "a1", "lastSentAt": "2026-06-24T13:50:00"}), encoding="utf-8")
+
+    report = generate_report(settings, {"ok": True})
+    attachment_names = {item["name"] for item in report["attachments"]}
+
+    assert report["latestActivityId"] == "a1"
+    assert report["latestActivityIncluded"] is False
+    assert "km_summary.csv" not in attachment_names
+    assert "segment_summary.csv" not in attachment_names
+    assert "hr_zone_summary.csv" not in attachment_names
+    assert "drift_summary.json" not in attachment_names
+    assert {"health_summary.json", "long_range_activity_daily.csv", "long_range_health_daily.csv", "long_range_period_summary.json", "weight.csv"}.issubset(attachment_names)
+    assert "本条运动已随之前邮件发送过" in report["summary"]
 
 
 def test_report_marks_correction_when_mail_already_sent_today(tmp_path, monkeypatch):
@@ -301,18 +397,34 @@ def test_report_marks_correction_when_mail_already_sent_today(tmp_path, monkeypa
     assert "更正" in sent[0]["Subject"]
 
 
-def test_activity_detail_and_download_archive(tmp_path):
+def test_activity_detail_and_download_archive(tmp_path, monkeypatch):
     settings = settings_for(tmp_path)
     settings.ensure_dirs()
     init_activity_db(settings.activity_db_path)
     fit_dir = settings.activity_project_dir / "data" / "fit_files"
     fit_dir.mkdir(parents=True, exist_ok=True)
     (fit_dir / "a1.fit").write_bytes(b"FIT")
+    monkeypatch.setattr(
+        "garmin_sync_service.dashboard.parse_fit_record_rows",
+        lambda path: ([
+            {"elapsed_s": 0, "distance_m": 0, "heart_rate": 140, "cadence": 168, "power_w": 220, "altitude_m": 10},
+            {"elapsed_s": 100, "distance_m": 400, "heart_rate": 150, "cadence": 170, "power_w": 230, "altitude_m": 11},
+            {"elapsed_s": 205, "distance_m": 800, "heart_rate": 155, "cadence": 172, "power_w": 235, "altitude_m": 12},
+            {"elapsed_s": 315, "distance_m": 1200, "heart_rate": 160, "cadence": 174, "power_w": 240, "altitude_m": 13},
+        ], {"available": True, "fitFile": path.name, "records": 4, "parser": "test"}),
+    )
 
     detail = activity_detail_payload(settings, "a1")
     assert detail["activity"]["name"] == "Morning Run"
     assert detail["activity"]["derived"]["distanceKm"] == 5
     assert detail["laps"][0]["derived"]["paceSecPerKm"] == 300
+    assert detail["recordVisuals"]["trackSummary"]["completedLaps"] == 3
+    assert detail["recordVisuals"]["trackSummary"]["estimatedLaps"] == 3
+    assert len(detail["recordVisuals"]["trackSplits"]) == 3
+    assert detail["recordVisuals"]["trackSplits"][0]["distanceM"] == 400
+    assert detail["recordVisuals"]["trackSplits"][0]["paceSecPerKm"] == 250
+    assert detail["recordVisuals"]["kmSplits"][0]["distanceM"] == 1000
+    assert detail["recordVisuals"]["cumulativeSeries"][-1]["distanceKm"] == 1.2
 
     archive = activity_download_archive(settings, "a1")
     assert archive["fitIncluded"] is True
@@ -419,6 +531,36 @@ def test_records_csv_falls_back_to_fitparse_when_fit_tool_fails(tmp_path, monkey
     assert "120" in csv_text
 
 
+def test_record_aggregate_files_summarize_km_zones_and_drift():
+    records = [
+        {"elapsed_s": 0, "distance_m": 0, "heart_rate": 140, "power_w": 220, "cadence": 168, "temperature_c": 28, "altitude_m": 10},
+        {"elapsed_s": 300, "distance_m": 1000, "heart_rate": 150, "power_w": 235, "cadence": 170, "temperature_c": 29, "altitude_m": 15},
+        {"elapsed_s": 620, "distance_m": 2000, "heart_rate": 160, "power_w": 245, "cadence": 172, "temperature_c": 30, "altitude_m": 18},
+    ]
+
+    km_rows = list(csv.DictReader(StringIO(reporting._km_summary_csv(records))))
+    assert [row["km"] for row in km_rows] == ["1", "2"]
+    assert km_rows[0]["distance_km"] == "1.0"
+    assert km_rows[0]["duration_s"] == "300.0"
+    assert km_rows[0]["pace_s_per_km"] == "300.0"
+    assert km_rows[0]["avg_hr"] == "150.0"
+
+    zone_rows = list(csv.DictReader(StringIO(reporting._hr_zone_summary_csv(records))))
+    zone_by_name = {row["zone"]: row for row in zone_rows}
+    assert zone_by_name["Z2"]["time_s"] == "300.0"
+    assert zone_by_name["Z3"]["time_s"] == "320.0"
+    assert zone_by_name["Z2"]["distance_km"] == "1.0"
+    assert zone_by_name["Z3"]["distance_km"] == "1.0"
+
+    drift = reporting._drift_summary(records, {"available": True, "records": 3})
+    assert drift["available"] is True
+    assert drift["splitBy"] == "distance"
+    assert drift["first_half"]["pace_s_per_km"] == 300.0
+    assert drift["second_half"]["pace_s_per_km"] == 320.0
+    assert drift["changes"]["heart_rate_drift_pct"] == 6.7
+    assert drift["changes"]["negative_split"] is False
+
+
 def test_sync_runner_status_tracks_progress_and_last_sync(tmp_path, monkeypatch):
     settings = settings_for(tmp_path)
     settings.ensure_dirs()
@@ -473,7 +615,7 @@ def test_ai_analysis_cache_deduplicates_and_omits_activity_names(tmp_path, monke
             json=lambda: {
                 "choices": [{
                     "message": {
-                        "content": '{"summary":"分析结果","sections":[{"title":"总体结论","items":[{"label":"状态","text":"分析结果","tone":"good"}]}]}'
+                        "content": '{"summary":"分析结果","cards":[{"id":"training","title":"训练状态","kicker":"卡片","value":"有氧偏高","note":"降低强度一天","score":68,"tone":"warn","intensity":"threshold"}],"calendarCards":[{"dateOffset":0,"title":"轻松恢复","note":"降低强度观察心率","tone":"neutral","intensity":"low"}],"sections":[{"title":"总体结论","items":[{"label":"状态","text":"分析结果","tone":"good"}]}]}'
                     }
                 }],
                 "usage": {"total_tokens": 10},
@@ -490,7 +632,13 @@ def test_ai_analysis_cache_deduplicates_and_omits_activity_names(tmp_path, monke
     request_text = calls[0]["messages"][1]["content"]
     assert "Sensitive Place Run" not in request_text
     assert "半马训练期" in request_text
+    assert '"cards"' in request_text
+    assert '"calendarCards"' in request_text
+    assert '"intensity"' in request_text
     assert first["sections"][0]["title"] == "总体结论"
+    assert first["cards"][0]["title"] == "训练状态"
+    assert first["cards"][0]["intensity"] == "threshold"
+    assert first["calendarCards"][0]["title"] == "轻松恢复"
 
 
 def test_ai_analysis_recovers_sections_from_truncated_json():
@@ -613,12 +761,8 @@ def test_graph_mail_send_supports_uncompressed_report_attachments(tmp_path, monk
         json.dumps({"access_token": "access-token", "refresh_token": "refresh-token", "expires_at": 4102444800}),
         encoding="utf-8",
     )
-    report_dir = settings.reports_dir / "garmin-daily-2026-06-24"
-    report_dir.mkdir(parents=True)
-    first = report_dir / "activity_summary.json"
-    second = report_dir / "records.csv"
-    first.write_text("{}", encoding="utf-8")
-    second.write_text("timestamp,heart_rate\n", encoding="utf-8")
+    init_activity_db(settings.activity_db_path)
+    report = generate_report(settings, {"ok": True})
     calls = []
 
     def fake_post(url, headers=None, json=None, data=None, timeout=None):
@@ -626,19 +770,19 @@ def test_graph_mail_send_supports_uncompressed_report_attachments(tmp_path, monk
         return SimpleNamespace(status_code=202, content=b"", text="", json=lambda: {})
 
     monkeypatch.setattr(microsoft_graph_mail.requests, "post", fake_post)
-    result = microsoft_graph_mail.send_report_via_graph(settings, {
-        "path": str(report_dir),
-        "summary": "summary",
-        "attachments": [
-            {"path": str(first), "name": first.name, "contentType": "application/json", "size": first.stat().st_size},
-            {"path": str(second), "name": second.name, "contentType": "text/csv", "size": second.stat().st_size},
-        ],
-    })
+    result = microsoft_graph_mail.send_report_via_graph(settings, report)
 
     assert result["ok"] is True
     attachments = calls[0]["json"]["message"]["attachments"]
-    assert [item["name"] for item in attachments] == ["activity_summary.json", "records.csv"]
-    assert attachments[0]["contentType"] == "application/json"
+    attachment_names = [item["name"] for item in attachments]
+    assert "activity_summary.json" not in attachment_names
+    assert "laps.csv" not in attachment_names
+    assert "km_summary.csv" in attachment_names
+    assert "segment_summary.csv" in attachment_names
+    assert "hr_zone_summary.csv" in attachment_names
+    assert "drift_summary.json" in attachment_names
+    assert "long_range_activity_daily.csv" in attachment_names
+    assert "records.csv" not in attachment_names
 
 
 def test_one_time_prompt_participates_in_ai_and_mail_then_deletes(tmp_path, monkeypatch):
@@ -665,7 +809,7 @@ def test_one_time_prompt_participates_in_ai_and_mail_then_deletes(tmp_path, monk
             json=lambda: {
                 "choices": [{
                     "message": {
-                        "content": '{"summary":"分析结果","sections":[{"title":"本次训练评估","items":[{"label":"负荷","text":"轻松跑更合适","tone":"neutral"}]}]}'
+                        "content": '{"summary":"分析结果","cards":[{"id":"next","title":"下一步","kicker":"执行","value":"轻松跑","note":"按计划降强度","score":72,"tone":"neutral","intensity":"low"}],"calendarCards":[{"dateOffset":1,"title":"轻松跑","note":"按计划降强度","tone":"neutral","intensity":"low"}],"sections":[{"title":"本次训练评估","items":[{"label":"负荷","text":"轻松跑更合适","tone":"neutral"}]}]}'
                     }
                 }],
                 "usage": {"total_tokens": 10},
@@ -695,7 +839,12 @@ def test_one_time_prompt_participates_in_ai_and_mail_then_deletes(tmp_path, monk
     analysis = ai_analysis.generate_ai_analysis_if_needed(settings, payload, force=True)
     assert analysis["ok"] is True
     assert "今天小腿酸痛" in ai_calls[0]["messages"][1]["content"]
+    assert "latestActivityAggregateFiles" in ai_calls[0]["messages"][1]["content"]
+    assert "km_summary.csv" in ai_calls[0]["messages"][1]["content"]
+    assert "hr_zone_summary.csv" in ai_calls[0]["messages"][1]["content"]
+    assert "drift_summary.json" in ai_calls[0]["messages"][1]["content"]
     assert load_one_time_prompt(settings)["aiUsed"] is True
+    assert settings_overview(settings)["oneTimePrompt"]["prompt"] == "今天小腿酸痛，下次计划 8km 轻松跑。"
     assert settings.one_time_prompt_path.exists()
 
     report = generate_report(settings, {"ok": True})

@@ -77,7 +77,8 @@
 
 5. 外部登录服务，可选
    - 公开版本默认使用本地登录。
-   - 私有部署如果设置 `AUTH_PROVIDER=wxylab`，登录请求会发送到配置的 WXY LAB Account V1 服务。
+   - 私有部署如果设置 `AUTH_PROVIDER=wxylab`，网页登录会跳转到配置的 WXY LAB Account Center SSO。
+   - SSO 回调成功后，Garmin Sync 仍会校验账号手机号，只允许 `ACCOUNT_ALLOWED_PHONE` 对应的账号访问。
 
 ## 是否有项目自己的云端
 

@@ -78,11 +78,7 @@ def settings_overview(settings: Settings) -> dict[str, Any]:
     }
     return {
         "profile": load_personal_profile(settings),
-        "oneTimePrompt": {
-            key: value
-            for key, value in load_one_time_prompt(settings).items()
-            if key != "prompt"
-        },
+        "oneTimePrompt": load_one_time_prompt(settings),
         "mail": {
             "provider": settings.mail_provider,
             "configured": graph_status["configured"] and graph_status["authorized"]

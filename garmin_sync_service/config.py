@@ -21,6 +21,20 @@ def _int(value: str | None, default: int) -> int:
         return default
 
 
+def _derive_sso_base_url(account_auth_base_url: str) -> str:
+    suffix = "/api/wxylab/account/v1"
+    base = account_auth_base_url.rstrip("/")
+    if base.lower().endswith(suffix):
+        return base[: -len(suffix)]
+    return base
+
+
+def _join_url(base: str, path: str) -> str:
+    if not base:
+        return ""
+    return f"{base.rstrip('/')}/{path.lstrip('/')}"
+
+
 @dataclass(frozen=True)
 class Settings:
     root_dir: Path
@@ -36,12 +50,18 @@ class Settings:
     local_auth_password_hash: str
     local_auth_session_secret: str
     local_auth_session_hours: int
+    session_idle_minutes: int
+    session_max_hours: int
 
     account_auth_base_url: str
     account_web_client_id: str
     account_service_client_id: str
     account_client_secret: str
     account_allowed_phone: str
+    account_sso_authorize_url: str
+    account_sso_token_url: str
+    account_redirect_uri: str
+    account_profile_url: str
 
     cookie_secure: bool
     cookie_name_access: str
@@ -81,6 +101,12 @@ class Settings:
         load_dotenv(root_dir / ".env")
 
         runtime_dir = Path(os.environ.get("GARMIN_SYNC_RUNTIME_DIR", root_dir / "runtime"))
+        account_auth_base_url = os.environ.get(
+            "ACCOUNT_AUTH_BASE_URL",
+            "https://wxylab.ltd/api/wxylab/account/v1",
+        ).rstrip("/")
+        account_sso_base_url = os.environ.get("ACCOUNT_SSO_BASE_URL", _derive_sso_base_url(account_auth_base_url)).rstrip("/")
+        public_base_url = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
         settings = cls(
             root_dir=root_dir,
             activity_project_dir=Path(os.environ.get("ACTIVITY_PROJECT_DIR", root_dir / "garmin-activity-sync")),
@@ -94,21 +120,33 @@ class Settings:
             local_auth_password_hash=os.environ.get("LOCAL_AUTH_PASSWORD_HASH", ""),
             local_auth_session_secret=os.environ.get("LOCAL_AUTH_SESSION_SECRET", ""),
             local_auth_session_hours=_int(os.environ.get("LOCAL_AUTH_SESSION_HOURS"), 12),
-            account_auth_base_url=os.environ.get(
-                "ACCOUNT_AUTH_BASE_URL",
-                "https://wxylab.ltd/api/wxylab/account/v1",
-            ).rstrip("/"),
+            session_idle_minutes=_int(os.environ.get("SESSION_IDLE_MINUTES"), 30),
+            session_max_hours=_int(os.environ.get("SESSION_MAX_HOURS"), 12),
+            account_auth_base_url=account_auth_base_url,
             account_web_client_id=os.environ.get("ACCOUNT_WEB_CLIENT_ID", "garmin-sync-web"),
             account_service_client_id=os.environ.get("ACCOUNT_SERVICE_CLIENT_ID", "garmin-sync-service"),
             account_client_secret=os.environ.get("ACCOUNT_CLIENT_SECRET", ""),
             account_allowed_phone=os.environ.get("ACCOUNT_ALLOWED_PHONE", ""),
+            account_sso_authorize_url=os.environ.get(
+                "ACCOUNT_SSO_AUTHORIZE_URL",
+                _join_url(account_sso_base_url, "/sso/authorize"),
+            ),
+            account_sso_token_url=os.environ.get(
+                "ACCOUNT_SSO_TOKEN_URL",
+                _join_url(account_sso_base_url, "/sso/token"),
+            ),
+            account_redirect_uri=os.environ.get(
+                "ACCOUNT_REDIRECT_URI",
+                _join_url(public_base_url, "/auth/callback") if public_base_url else "",
+            ),
+            account_profile_url=os.environ.get("ACCOUNT_PROFILE_URL", _join_url(account_sso_base_url, "/account/profile")),
             cookie_secure=_bool(os.environ.get("COOKIE_SECURE"), True),
             cookie_name_access=os.environ.get("COOKIE_NAME_ACCESS", "garmin_sync_access_token"),
             cookie_name_refresh=os.environ.get("COOKIE_NAME_REFRESH", "garmin_sync_refresh_token"),
-            public_base_url=os.environ.get("PUBLIC_BASE_URL", "").rstrip("/"),
+            public_base_url=public_base_url,
             sync_activity_days=_int(os.environ.get("SYNC_ACTIVITY_DAYS"), 30),
             sync_health_days=_int(os.environ.get("SYNC_HEALTH_DAYS"), 14),
-            daily_run_time=os.environ.get("DAILY_RUN_TIME", "09:40"),
+            daily_run_time=os.environ.get("DAILY_RUN_TIME", "13:50"),
             enable_scheduler=_bool(os.environ.get("ENABLE_SCHEDULER"), True),
             smtp_host=os.environ.get("SMTP_HOST", ""),
             smtp_port=_int(os.environ.get("SMTP_PORT"), 465),

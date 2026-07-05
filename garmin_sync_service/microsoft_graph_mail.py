@@ -225,6 +225,7 @@ def send_report_via_graph(settings: Settings, report: dict) -> dict[str, Any]:
         total_bytes=total_size,
         subject=subject,
         correction=bool(report.get("correction")),
+        activity_id=str(report.get("sentActivityId") or ""),
     )
     if report.get("oneTimePromptIncluded"):
         mark_one_time_prompt_used(settings, "mail")

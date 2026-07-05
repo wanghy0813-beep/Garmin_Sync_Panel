@@ -118,6 +118,10 @@ def _history_path(settings: Settings) -> Path:
     return settings.runtime_dir / "service_status_history.json"
 
 
+def _ui_usage_path(settings: Settings) -> Path:
+    return settings.runtime_dir / "ui_usage.json"
+
+
 def _read_history(settings: Settings) -> list[dict[str, Any]]:
     path = _history_path(settings)
     if not path.exists():
@@ -132,6 +136,65 @@ def _read_history(settings: Settings) -> list[dict[str, Any]]:
 def _write_history(settings: Settings, rows: list[dict[str, Any]]) -> None:
     path = _history_path(settings)
     path.write_text(json.dumps(rows[-288:], ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _read_ui_usage(settings: Settings) -> dict[str, Any]:
+    path = _ui_usage_path(settings)
+    if not path.exists():
+        return {"events": {}, "updatedAt": ""}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"events": {}, "updatedAt": ""}
+    return data if isinstance(data, dict) else {"events": {}, "updatedAt": ""}
+
+
+def _write_ui_usage(settings: Settings, data: dict[str, Any]) -> None:
+    _ui_usage_path(settings).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def record_ui_event(settings: Settings, name: str, context: str = "") -> dict[str, Any]:
+    safe_name = "".join(ch for ch in str(name or "") if ch.isalnum() or ch in "._:-")[:80]
+    safe_context = str(context or "")[:120]
+    if not safe_name:
+        return ui_usage_payload(settings)
+    now = datetime.now().isoformat(timespec="seconds")
+    data = _read_ui_usage(settings)
+    events = data.setdefault("events", {})
+    item = events.setdefault(safe_name, {"count": 0, "lastAt": "", "contexts": {}})
+    item["count"] = int(item.get("count") or 0) + 1
+    item["lastAt"] = now
+    if safe_context:
+        contexts = item.setdefault("contexts", {})
+        contexts[safe_context] = int(contexts.get(safe_context) or 0) + 1
+    data["updatedAt"] = now
+    _write_ui_usage(settings, data)
+    return ui_usage_payload(settings)
+
+
+def ui_usage_payload(settings: Settings, *, limit: int = 8) -> dict[str, Any]:
+    data = _read_ui_usage(settings)
+    events = data.get("events") if isinstance(data.get("events"), dict) else {}
+    rows = []
+    for name, item in events.items():
+        if not isinstance(item, dict):
+            continue
+        contexts = item.get("contexts") if isinstance(item.get("contexts"), dict) else {}
+        top_context = ""
+        if contexts:
+            top_context = max(contexts.items(), key=lambda pair: int(pair[1] or 0))[0]
+        rows.append({
+            "name": name,
+            "count": int(item.get("count") or 0),
+            "lastAt": item.get("lastAt") or "",
+            "topContext": top_context,
+        })
+    rows.sort(key=lambda row: (row["count"], row["lastAt"]), reverse=True)
+    return {
+        "updatedAt": data.get("updatedAt") or "",
+        "top": rows[:limit],
+        "totalEvents": sum(row["count"] for row in rows),
+    }
 
 
 def record_service_status(settings: Settings, *, ok: bool = True, message: str = "ok") -> None:
@@ -167,4 +230,5 @@ def system_status_payload(settings: Settings) -> dict[str, Any]:
         "history": recent,
         "recentOk": not failures,
         "recentFailures": len(failures),
+        "uiUsage": ui_usage_payload(settings),
     }

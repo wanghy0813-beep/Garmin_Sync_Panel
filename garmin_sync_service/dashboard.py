@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
 import sqlite3
 import zipfile
@@ -14,7 +15,7 @@ from typing import Any
 
 from .ai_analysis import latest_ai_analysis
 from .config import Settings
-from .fit_fallback import parse_fit_laps
+from .fit_fallback import parse_fit_laps, parse_fit_record_rows
 from .mail_status import load_mail_status
 from .system_status import system_status_payload
 
@@ -80,6 +81,165 @@ def _activity_derived(activity: dict[str, Any], laps: list[dict[str, Any]] | Non
         "paceSecPerKm": round(pace_s_per_km, 1) if pace_s_per_km else None,
         "lapCount": len(laps),
         "elevationGainM": round(_to_float(activity.get("elevation_gain_m")), 1),
+    }
+
+
+def _record_number(row: dict[str, Any], key: str) -> float:
+    return _to_float(row.get(key))
+
+
+def _record_distance_m(row: dict[str, Any]) -> float:
+    return _record_number(row, "distance_m") or _record_number(row, "distance_km") * 1000.0
+
+
+def _weighted_average(values: list[tuple[float, float]]) -> float | None:
+    usable = [(value, weight if weight > 0 else 1.0) for value, weight in values if value > 0]
+    total = sum(weight for _, weight in usable)
+    if not usable or total <= 0:
+        return None
+    return round(sum(value * weight for value, weight in usable) / total, 1)
+
+
+def _activity_record_rows(settings: Settings, activity: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    fit_file = _activity_fit_file(settings, activity)
+    if not fit_file:
+        return [], {"available": False, "reason": "FIT file not found"}
+    rows, meta = parse_fit_record_rows(fit_file)
+    return rows, meta
+
+
+def _record_intervals(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    intervals: list[dict[str, Any]] = []
+    previous: dict[str, Any] | None = None
+    for row in records:
+        current = {
+            "elapsed_s": _record_number(row, "elapsed_s"),
+            "distance_m": _record_distance_m(row),
+            "altitude_m": _record_number(row, "altitude_m"),
+            "row": row,
+        }
+        if previous is not None:
+            duration_s = max(0.0, current["elapsed_s"] - previous["elapsed_s"])
+            distance_m = max(0.0, current["distance_m"] - previous["distance_m"])
+            if duration_s > 0 and distance_m > 0:
+                intervals.append({
+                    "duration_s": duration_s,
+                    "distance_m": distance_m,
+                    "start_distance_m": previous["distance_m"],
+                    "end_distance_m": current["distance_m"],
+                    "altitude_gain_m": max(0.0, current["altitude_m"] - previous["altitude_m"]) if current["altitude_m"] and previous["altitude_m"] else 0.0,
+                    "row": row,
+                })
+        previous = current
+    return intervals
+
+
+def _empty_split_bucket(index: int, split_m: float) -> dict[str, Any]:
+    return {
+        "index": index,
+        "splitM": split_m,
+        "distanceM": 0.0,
+        "durationS": 0.0,
+        "elevationGainM": 0.0,
+        "hr": [],
+        "cadence": [],
+        "power": [],
+        "temperature": [],
+    }
+
+
+def _split_bucket_payload(bucket: dict[str, Any], total_distance_m: float, split_m: float, label_prefix: str) -> dict[str, Any]:
+    distance_m = float(bucket["distanceM"])
+    duration_s = float(bucket["durationS"])
+    pace = duration_s / (distance_m / 1000.0) if distance_m > 0 and duration_s > 0 else None
+    cumulative_m = min(total_distance_m, bucket["index"] * split_m)
+    return {
+        "index": bucket["index"],
+        "label": f"{label_prefix}{bucket['index']}",
+        "distanceM": round(distance_m, 1),
+        "distanceKm": round(distance_m / 1000.0, 3),
+        "durationS": round(duration_s, 1),
+        "paceSecPerKm": round(pace, 1) if pace else None,
+        "avgHr": _weighted_average(bucket["hr"]),
+        "avgCadence": _weighted_average(bucket["cadence"]),
+        "avgPower": _weighted_average(bucket["power"]),
+        "avgTemp": _weighted_average(bucket["temperature"]),
+        "elevationGainM": round(float(bucket["elevationGainM"]), 1),
+        "cumulativeDistanceKm": round(cumulative_m / 1000.0, 2),
+        "progressPct": round(min(100.0, (cumulative_m / total_distance_m) * 100.0), 1) if total_distance_m > 0 else 0,
+    }
+
+
+def _record_splits(records: list[dict[str, Any]], split_m: float, label_prefix: str) -> list[dict[str, Any]]:
+    buckets: dict[int, dict[str, Any]] = {}
+    total_distance_m = max((_record_distance_m(row) for row in records), default=0.0)
+    for interval in _record_intervals(records):
+        start = interval["start_distance_m"]
+        end = interval["end_distance_m"]
+        distance = interval["distance_m"]
+        cursor = start
+        while cursor < end:
+            index = max(1, int(math.floor(cursor / split_m)) + 1)
+            boundary = min(end, index * split_m)
+            segment_distance = max(0.0, boundary - cursor)
+            if segment_distance <= 0:
+                break
+            ratio = segment_distance / distance if distance > 0 else 0.0
+            segment_duration = interval["duration_s"] * ratio
+            bucket = buckets.setdefault(index, _empty_split_bucket(index, split_m))
+            row = interval["row"]
+            weight = segment_duration or segment_distance or 1.0
+            bucket["distanceM"] += segment_distance
+            bucket["durationS"] += segment_duration
+            bucket["elevationGainM"] += interval["altitude_gain_m"] * ratio
+            bucket["hr"].append((_record_number(row, "heart_rate"), weight))
+            bucket["cadence"].append((_record_number(row, "cadence"), weight))
+            bucket["power"].append((_record_number(row, "power_w"), weight))
+            bucket["temperature"].append((_record_number(row, "temperature_c"), weight))
+            cursor = boundary
+    return [
+        _split_bucket_payload(bucket, total_distance_m, split_m, label_prefix)
+        for _, bucket in sorted(buckets.items())
+    ]
+
+
+def _cumulative_series(records: list[dict[str, Any]], limit: int = 80) -> list[dict[str, Any]]:
+    if not records:
+        return []
+    step = max(1, math.ceil(len(records) / limit))
+    series = []
+    for row in records[::step]:
+        series.append({
+            "elapsedS": round(_record_number(row, "elapsed_s"), 1),
+            "distanceKm": round(_record_distance_m(row) / 1000.0, 3),
+            "heartRate": int(_record_number(row, "heart_rate")) if _record_number(row, "heart_rate") else None,
+            "paceSecPerKm": round(_record_number(row, "pace_sec_per_km"), 1) if _record_number(row, "pace_sec_per_km") else None,
+        })
+    if records and series[-1]["distanceKm"] != round(_record_distance_m(records[-1]) / 1000.0, 3):
+        row = records[-1]
+        series.append({
+            "elapsedS": round(_record_number(row, "elapsed_s"), 1),
+            "distanceKm": round(_record_distance_m(row) / 1000.0, 3),
+            "heartRate": int(_record_number(row, "heart_rate")) if _record_number(row, "heart_rate") else None,
+            "paceSecPerKm": round(_record_number(row, "pace_sec_per_km"), 1) if _record_number(row, "pace_sec_per_km") else None,
+        })
+    return series
+
+
+def _record_visual_payload(settings: Settings, activity: dict[str, Any]) -> dict[str, Any]:
+    records, meta = _activity_record_rows(settings, activity)
+    total_distance_m = max((_record_distance_m(row) for row in records), default=0.0)
+    return {
+        "meta": {**meta, "distanceM": round(total_distance_m, 1)},
+        "trackSummary": {
+            "standardLapM": 400,
+            "estimatedLaps": round(total_distance_m / 400.0, 2) if total_distance_m else 0,
+            "completedLaps": int(total_distance_m // 400) if total_distance_m else 0,
+            "partialLapM": round(total_distance_m % 400, 1) if total_distance_m else 0,
+        },
+        "trackSplits": _record_splits(records, 400.0, "圈"),
+        "kmSplits": _record_splits(records, 1000.0, "km"),
+        "cumulativeSeries": _cumulative_series(records),
     }
 
 
@@ -275,10 +435,10 @@ def _period_options(conn: sqlite3.Connection) -> dict[str, Any]:
         "quartersByYear": {year: sorted(values) for year, values in quarters_by_year.items()},
         "weeks": [weeks[key] for key in sorted(weeks.keys(), reverse=True)],
         "defaultSelection": {
-            "rangeType": "month",
+            "rangeType": "recent60",
             "year": default_anchor.year,
             "month": default_anchor.month,
-            "label": f"{default_anchor.year}-{default_anchor.month:02d}",
+            "label": "近 60 天",
         },
         "minDate": dates[0].isoformat() if dates else today.isoformat(),
         "maxDate": latest.isoformat(),
@@ -297,10 +457,22 @@ def _selected_range(
     options = options or _period_options(conn)
     default = options.get("defaultSelection") or {}
     selected = str(range_type or default.get("rangeType") or "month").lower()
-    if selected not in {"week", "month", "quarter", "year", "all"}:
-        selected = "month"
+    if selected not in {"recent30", "recent60", "week", "month", "quarter", "year", "all"}:
+        selected = "recent60"
     default_year = _parse_int(default.get("year"), datetime.now().year)
     selected_year = _parse_int(year, default_year)
+    if selected in {"recent30", "recent60"}:
+        days = 30 if selected == "recent30" else 60
+        end = datetime.now().date()
+        start = end - timedelta(days=days - 1)
+        return {
+            "rangeType": selected,
+            "days": days,
+            "startDate": start.isoformat(),
+            "endDate": end.isoformat(),
+            "label": f"近 {days} 天",
+            "grain": "day",
+        }
     if selected == "all":
         start = _parse_date(options.get("minDate")) or datetime.now().date()
         end = _parse_date(options.get("maxDate")) or start
@@ -519,7 +691,7 @@ def _activity_summary_between(conn: sqlite3.Connection, start: date, end: date) 
     return {**row, "periodStart": start.isoformat(), "periodEnd": end.isoformat()}
 
 
-def _activities_between(conn: sqlite3.Connection, start: date, end: date, limit: int = 120) -> list[dict[str, Any]]:
+def _activities_between(conn: sqlite3.Connection, start: date, end: date, limit: int = 120, offset: int = 0) -> list[dict[str, Any]]:
     if not _table_exists(conn, "activities"):
         return []
     where, args = _activity_where_between(start, end)
@@ -530,11 +702,134 @@ def _activities_between(conn: sqlite3.Connection, start: date, end: date, limit:
         FROM activities
         WHERE {where}
         ORDER BY start_time DESC
-        LIMIT ?
+        LIMIT ? OFFSET ?
         """,
-        (*args, limit),
+        (*args, limit, max(0, offset)),
     )
     return [{**row, "derived": _activity_derived(row)} for row in rows]
+
+
+def activity_page_payload(
+    settings: Settings,
+    *,
+    range_type: str | None = None,
+    year: int | str | None = None,
+    month: int | str | None = None,
+    quarter: int | str | None = None,
+    week_start: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    limit: int = 30,
+    offset: int = 0,
+) -> dict[str, Any]:
+    limit = min(80, max(1, int(limit or 30)))
+    offset = max(0, int(offset or 0))
+    conn = _connect(settings.activity_db_path)
+    if not conn:
+        return {"activities": [], "limit": limit, "offset": offset, "total": 0, "hasMore": False, "selectedRange": {}, "trainingTimers": {}}
+    try:
+        period_options = _period_options(conn)
+        selected_range = _selected_range(conn, range_type, year, month, quarter, week_start, period_options)
+        range_start = _parse_date(selected_range.get("startDate")) or datetime.now().date()
+        range_end = _parse_date(selected_range.get("endDate")) or range_start
+        query_start = _parse_date(start_date) or range_start
+        query_end = _parse_date(end_date) or range_end
+        if query_end < query_start:
+            query_start, query_end = range_start, range_end
+        total = int((_activity_summary_between(conn, query_start, query_end) or {}).get("activities") or 0)
+        activities = _activities_between(conn, query_start, query_end, limit=limit, offset=offset)
+        next_offset = offset + len(activities)
+        return {
+            "activities": activities,
+            "limit": limit,
+            "offset": offset,
+            "nextOffset": next_offset,
+            "total": total,
+            "hasMore": next_offset < total,
+            "selectedRange": selected_range,
+            "trainingTimers": _training_timers(conn, latest_ai_analysis(settings).get("heartRateThresholds")),
+        }
+    finally:
+        conn.close()
+
+
+def _training_timers(conn: sqlite3.Connection, heart_rate_thresholds: dict[str, Any] | None = None) -> dict[str, Any]:
+    if not _table_exists(conn, "activities"):
+        return {}
+    rows = _rows(
+        conn,
+        """
+        SELECT *
+        FROM activities
+        ORDER BY start_time DESC
+        LIMIT 500
+        """,
+    )
+    today = datetime.now().date()
+    long_threshold_km = 15.0
+
+    def enriched(row: dict[str, Any]) -> dict[str, Any]:
+        derived = _activity_derived(row)
+        started = _parse_date(str(row.get("start_time") or "")[:10])
+        distance_km = _to_float(derived.get("distanceKm"))
+        avg_hr = _to_float(row.get("avg_hr"))
+        max_hr = _to_float(row.get("max_hr"))
+        return {
+            **row,
+            "derived": derived,
+            "startedDate": started,
+            "distanceKm": distance_km,
+            "avgHr": avg_hr,
+            "maxHr": max_hr,
+        }
+
+    items = [enriched(row) for row in rows]
+
+    def is_running(row: dict[str, Any]) -> bool:
+        sport = str(row.get("sport_type") or "").lower()
+        return "run" in sport or "running" in sport or sport in {"跑步", "running"}
+
+    def is_long(row: dict[str, Any]) -> bool:
+        return is_running(row) and _to_float(row.get("distanceKm")) >= long_threshold_km
+
+    def threshold_floor() -> int:
+        zones = (heart_rate_thresholds or {}).get("zones") or []
+        for zone in zones:
+            if zone.get("key") in {"threshold", "high"} and zone.get("minHr"):
+                return int(zone.get("minHr"))
+        return 168
+
+    intensity_floor = threshold_floor()
+
+    def is_intensity(row: dict[str, Any]) -> bool:
+        return is_running(row) and (
+            _to_float(row.get("avgHr")) >= intensity_floor
+            or _to_float(row.get("maxHr")) >= intensity_floor + 14
+        )
+
+    def card(row: dict[str, Any] | None, label: str, threshold: str = "") -> dict[str, Any]:
+        if not row or not row.get("startedDate"):
+            return {"label": label, "daysSince": None, "date": "", "distanceKm": None, "avgHr": None, "maxHr": None, "threshold": threshold}
+        started = row["startedDate"]
+        return {
+            "label": label,
+            "daysSince": max(0, (today - started).days),
+            "date": started.isoformat(),
+            "distanceKm": round(_to_float(row.get("distanceKm")), 2),
+            "avgHr": round(_to_float(row.get("avgHr"))) if row.get("avgHr") else None,
+            "maxHr": round(_to_float(row.get("maxHr"))) if row.get("maxHr") else None,
+            "threshold": threshold,
+        }
+
+    latest_activity = next((row for row in items if is_running(row)), items[0] if items else None)
+    latest_long = next((row for row in items if is_long(row)), None)
+    latest_intensity = next((row for row in items if is_intensity(row)), None)
+    return {
+        "longDistanceThresholdKm": long_threshold_km,
+        "latestLongDistance": card(latest_long, "上次长距离", f">= {long_threshold_km:g} km"),
+        "latestIntensity": card(latest_intensity, "上次强度训练", f"AI 阈值：均心率 >= {intensity_floor} 或最高 >= {intensity_floor + 14}"),
+        "latestActivity": card(latest_activity, "上次跑步"),
+    }
 
 
 def _activity_sports_between(conn: sqlite3.Connection, start: date, end: date) -> list[dict[str, Any]]:
@@ -1233,6 +1528,7 @@ def activity_detail_payload(settings: Settings, activity_id: str) -> dict[str, A
     return {
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
         "activity": {**activity, "derived": _activity_derived(activity, laps)},
+        "recordVisuals": _record_visual_payload(settings, activity),
         "laps": [
             {**lap, "derived": _activity_derived(lap)}
             for lap in laps
