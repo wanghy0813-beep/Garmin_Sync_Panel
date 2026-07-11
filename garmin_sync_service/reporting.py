@@ -13,6 +13,7 @@ from typing import Any
 from .config import Settings
 from .dashboard import activities_csv, activity_detail_payload, activity_laps_csv, dashboard_payload
 from .fit_fallback import parse_fit_record_rows
+from .location_context import activity_location_hint, external_weather_context
 from .mail_attachments import report_attachments, total_attachment_size
 from .mail_status import load_mail_status, record_mail_sent
 from .microsoft_graph_mail import send_report_via_graph
@@ -69,9 +70,11 @@ HR_ZONES = [
 
 CORE_MAIL_ATTACHMENT_NAMES = {
     "health_summary.json",
+    "latest_health_snapshot.json",
     "long_range_activity_daily.csv",
     "long_range_health_daily.csv",
     "long_range_period_summary.json",
+    "one_time_context.json",
     "weight.csv",
 }
 
@@ -80,6 +83,9 @@ LATEST_ACTIVITY_ATTACHMENT_NAMES = {
     "segment_summary.csv",
     "hr_zone_summary.csv",
     "drift_summary.json",
+    "records_5s.csv",
+    "training_effect.json",
+    "weather_summary.json",
 }
 
 
@@ -132,7 +138,7 @@ def _latest_activity_detail(settings: Settings, payload: dict[str, Any]) -> dict
     activity_id = latest.get("activity_id")
     if not activity_id:
         return None
-    return activity_detail_payload(settings, str(activity_id))
+    return activity_detail_payload(settings, str(activity_id), include_ai_advice=False)
 
 
 def _activity_fit_file(settings: Settings, activity: dict[str, Any]) -> Path | None:
@@ -210,7 +216,75 @@ def _fit_record_rows(settings: Settings, activity: dict[str, Any]) -> tuple[list
 
 def _fit_records_csv(settings: Settings, activity: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     rows, meta = _fit_record_rows(settings, activity)
+    rows = _normalized_record_rows(rows, activity)
     return _csv_from_rows(rows, FIT_RECORD_FIELDNAMES), meta
+
+
+def _records_5s_csv(records: list[dict[str, Any]]) -> str:
+    sampled: list[dict[str, Any]] = []
+    last_elapsed: float | None = None
+    for row in records:
+        elapsed_s = _record_float(row, "elapsed_s")
+        if not sampled:
+            sampled.append(row)
+            last_elapsed = elapsed_s
+            continue
+        if last_elapsed is None or elapsed_s - last_elapsed >= 5.0:
+            sampled.append(row)
+            last_elapsed = elapsed_s
+    if records and sampled[-1] is not records[-1]:
+        sampled.append(records[-1])
+    return _csv_from_rows(sampled, FIT_RECORD_FIELDNAMES)
+
+
+def _timestamp_seconds(value: Any) -> float | None:
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    else:
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = float(raw)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    if parsed > 10_000_000_000:
+        parsed = parsed / 1000.0
+    return parsed
+
+
+def _has_elapsed_progress(records: list[dict[str, Any]]) -> bool:
+    elapsed_values = [_record_float(row, "elapsed_s") for row in records]
+    return bool(elapsed_values and max(elapsed_values) > min(elapsed_values))
+
+
+def _normalized_record_rows(records: list[dict[str, Any]], activity: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    normalized = [dict(row) for row in records]
+    first_timestamp_s: float | None = None
+    for row in normalized:
+        timestamp_s = _timestamp_seconds(row.get("timestamp"))
+        if timestamp_s is None:
+            continue
+        if first_timestamp_s is None:
+            first_timestamp_s = timestamp_s
+        if row.get("elapsed_s") in {None, ""}:
+            row["elapsed_s"] = round(timestamp_s - first_timestamp_s, 1)
+
+    if _has_elapsed_progress(normalized):
+        return normalized
+
+    activity = activity or {}
+    total_distance_m = max((_record_distance_m(row) for row in normalized), default=0.0) or _activity_distance_m(activity)
+    duration_s = _activity_duration_s(activity)
+    if total_distance_m > 0 and duration_s > 0:
+        for row in normalized:
+            row["elapsed_s"] = round((_record_distance_m(row) / total_distance_m) * duration_s, 1)
+    return normalized
 
 
 def _num(value: Any) -> float:
@@ -271,6 +345,26 @@ def _record_intervals(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return intervals
 
 
+def _activity_distance_m(activity: dict[str, Any]) -> float:
+    derived = activity.get("derived") or {}
+    return _num(activity.get("distance_m")) or _num(derived.get("distanceKm")) * 1000.0
+
+
+def _activity_duration_s(activity: dict[str, Any]) -> float:
+    derived = activity.get("derived") or {}
+    return _num(activity.get("duration_s")) or _num(derived.get("durationMin")) * 60.0
+
+
+def _aggregate_source_segments(laps: list[dict[str, Any]], activity: dict[str, Any]) -> list[dict[str, Any]]:
+    activity_distance_m = _activity_distance_m(activity)
+    lap_distance_m = sum(_num(item.get("distance_m")) for item in laps)
+    if laps and (activity_distance_m <= 0 or lap_distance_m >= activity_distance_m * 0.9):
+        return laps
+    if activity and (activity_distance_m > 0 or _activity_duration_s(activity) > 0):
+        return [activity]
+    return []
+
+
 def _weighted_avg(values: list[tuple[float, float]]) -> float | str:
     usable = [(value, weight if weight > 0 else 1.0) for value, weight in values if value > 0]
     total_weight = sum(weight for _, weight in usable)
@@ -285,9 +379,80 @@ def _pace_from(distance_km: float, duration_s: float) -> float | str:
     return round(duration_s / distance_km, 1)
 
 
-def _km_summary_csv(records: list[dict[str, Any]]) -> str:
+def _km_summary_from_segments(laps: list[dict[str, Any]], activity: dict[str, Any]) -> str:
     buckets: dict[int, dict[str, Any]] = {}
-    for interval in _record_intervals(records):
+    cursor_m = 0.0
+    for item in _aggregate_source_segments(laps, activity):
+        distance_m = _num(item.get("distance_m")) or _activity_distance_m(item)
+        duration_s = _num(item.get("duration_s")) or _activity_duration_s(item)
+        if distance_m <= 0 or duration_s <= 0:
+            continue
+        remaining_m = distance_m
+        while remaining_m > 0:
+            km = max(1, int(math.floor(cursor_m / 1000.0)) + 1)
+            chunk_m = min(remaining_m, (km * 1000.0) - cursor_m)
+            if chunk_m <= 0:
+                chunk_m = min(remaining_m, 1000.0)
+            ratio = chunk_m / distance_m
+            chunk_duration_s = duration_s * ratio
+            bucket = buckets.setdefault(km, {
+                "distance_m": 0.0,
+                "duration_s": 0.0,
+                "hr": [],
+                "max_hr": 0.0,
+                "power": [],
+                "max_power": 0.0,
+                "cadence": [],
+                "temperature": [],
+                "elevation_gain_m": 0.0,
+            })
+            weight = chunk_duration_s or chunk_m or 1.0
+            avg_hr = _record_float(item, "avg_hr")
+            max_hr = _record_float(item, "max_hr")
+            avg_power = _record_float(item, "avg_power")
+            max_power = _record_float(item, "max_power")
+            bucket["distance_m"] += chunk_m
+            bucket["duration_s"] += chunk_duration_s
+            bucket["hr"].append((avg_hr, weight))
+            bucket["power"].append((avg_power, weight))
+            bucket["cadence"].append((_record_float(item, "avg_cadence"), weight))
+            bucket["temperature"].append((_record_float(item, "avg_temp"), weight))
+            bucket["max_hr"] = max(bucket["max_hr"], max_hr or avg_hr)
+            bucket["max_power"] = max(bucket["max_power"], max_power or avg_power)
+            bucket["elevation_gain_m"] += _record_float(item, "elevation_gain_m") * ratio
+            cursor_m += chunk_m
+            remaining_m -= chunk_m
+
+    rows = []
+    for km, bucket in sorted(buckets.items()):
+        distance_km = bucket["distance_m"] / 1000.0
+        duration_s = bucket["duration_s"]
+        rows.append({
+            "km": km,
+            "distance_km": round(distance_km, 2),
+            "duration_s": round(duration_s, 1),
+            "pace_s_per_km": _pace_from(distance_km, duration_s),
+            "avg_hr": _weighted_avg(bucket["hr"]),
+            "max_hr": int(bucket["max_hr"]) if bucket["max_hr"] else "",
+            "avg_power": _weighted_avg(bucket["power"]),
+            "max_power": int(bucket["max_power"]) if bucket["max_power"] else "",
+            "avg_cadence": _weighted_avg(bucket["cadence"]),
+            "avg_temp": _weighted_avg(bucket["temperature"]),
+            "elevation_gain_m": round(bucket["elevation_gain_m"], 1),
+        })
+    return _csv_from_rows(rows, KM_SUMMARY_FIELDNAMES)
+
+
+def _km_summary_csv(
+    records: list[dict[str, Any]],
+    laps: list[dict[str, Any]] | None = None,
+    activity: dict[str, Any] | None = None,
+) -> str:
+    buckets: dict[int, dict[str, Any]] = {}
+    intervals = _record_intervals(records)
+    if not intervals:
+        return _km_summary_from_segments(laps or [], activity or {})
+    for interval in intervals:
         end_distance = interval["end_distance_m"]
         km = max(1, int(math.ceil(end_distance / 1000.0))) if end_distance > 0 else 1
         bucket = buckets.setdefault(km, {
@@ -357,19 +522,29 @@ def _segment_summary_csv(laps: list[dict[str, Any]], activity: dict[str, Any]) -
     return _csv_from_rows(rows, SEGMENT_SUMMARY_FIELDNAMES)
 
 
-def _hr_zone_summary_csv(records: list[dict[str, Any]]) -> str:
+def _zone_for_hr(heart_rate: float) -> str:
+    for name, hr_min, hr_max in HR_ZONES:
+        if hr_min <= heart_rate < hr_max:
+            return name
+    return ""
+
+
+def _hr_zone_summary_from_segments(laps: list[dict[str, Any]], activity: dict[str, Any]) -> str:
     buckets = {
         name: {"zone": name, "hr_min": hr_min, "hr_max": hr_max, "time_s": 0.0, "distance_km": 0.0}
         for name, hr_min, hr_max in HR_ZONES
     }
-    intervals = _record_intervals(records)
-    for interval in intervals:
-        heart_rate = _record_float(interval["row"], "heart_rate")
-        for name, hr_min, hr_max in HR_ZONES:
-            if hr_min <= heart_rate < hr_max:
-                buckets[name]["time_s"] += interval["duration_s"]
-                buckets[name]["distance_km"] += interval["distance_m"] / 1000.0
-                break
+    for item in _aggregate_source_segments(laps, activity):
+        heart_rate = _record_float(item, "avg_hr")
+        zone = _zone_for_hr(heart_rate)
+        if not zone:
+            continue
+        buckets[zone]["time_s"] += _num(item.get("duration_s")) or _activity_duration_s(item)
+        buckets[zone]["distance_km"] += (_num(item.get("distance_m")) or _activity_distance_m(item)) / 1000.0
+    return _hr_zone_rows_csv(buckets)
+
+
+def _hr_zone_rows_csv(buckets: dict[str, dict[str, Any]]) -> str:
     total_time = sum(bucket["time_s"] for bucket in buckets.values())
     rows = []
     for name, _, _ in HR_ZONES:
@@ -383,6 +558,27 @@ def _hr_zone_summary_csv(records: list[dict[str, Any]]) -> str:
             "percent_time": round((bucket["time_s"] / total_time) * 100.0, 1) if total_time else 0,
         })
     return _csv_from_rows(rows, HR_ZONE_FIELDNAMES)
+
+
+def _hr_zone_summary_csv(
+    records: list[dict[str, Any]],
+    laps: list[dict[str, Any]] | None = None,
+    activity: dict[str, Any] | None = None,
+) -> str:
+    buckets = {
+        name: {"zone": name, "hr_min": hr_min, "hr_max": hr_max, "time_s": 0.0, "distance_km": 0.0}
+        for name, hr_min, hr_max in HR_ZONES
+    }
+    intervals = _record_intervals(records)
+    if not intervals:
+        return _hr_zone_summary_from_segments(laps or [], activity or {})
+    for interval in intervals:
+        heart_rate = _record_float(interval["row"], "heart_rate")
+        zone = _zone_for_hr(heart_rate)
+        if zone:
+            buckets[zone]["time_s"] += interval["duration_s"]
+            buckets[zone]["distance_km"] += interval["distance_m"] / 1000.0
+    return _hr_zone_rows_csv(buckets)
 
 
 def _summarize_intervals(intervals: list[dict[str, Any]]) -> dict[str, Any]:
@@ -445,6 +641,69 @@ def _drift_summary(records: list[dict[str, Any]], records_meta: dict[str, Any]) 
     }
 
 
+def _training_effect_payload(detail: dict[str, Any], activity: dict[str, Any], drift: dict[str, Any]) -> dict[str, Any]:
+    performance = detail.get("performanceAnalysis") or {}
+    summary = performance.get("summary") or {}
+    return {
+        "available": bool(performance.get("available") or summary),
+        "source": performance.get("source") or "activity_summary",
+        "activity": {
+            "activityId": _activity_id(activity),
+            "name": activity.get("name"),
+            "sportType": activity.get("sport_type"),
+            "startTime": activity.get("start_time"),
+            "distanceKm": round(_activity_distance_m(activity) / 1000.0, 2) if _activity_distance_m(activity) else None,
+            "durationS": round(_activity_duration_s(activity), 1) if _activity_duration_s(activity) else None,
+            "avgHr": activity.get("avg_hr"),
+            "maxHr": activity.get("max_hr"),
+        },
+        "estimatedTrainingEffect": {
+            "trainingLoadAu": summary.get("trainingLoad"),
+            "intensity": summary.get("intensity"),
+            "paceStabilityScore": summary.get("paceStabilityScore"),
+            "paceCvPct": summary.get("paceCvPct"),
+            "heartRateDriftPct": summary.get("heartRateDriftPct"),
+            "negativeSplit": summary.get("negativeSplit"),
+            "splitCount": summary.get("splitCount"),
+        },
+        "intensityDistribution": performance.get("intensityDistribution") or [],
+        "splitQuality": performance.get("splitQuality") or {},
+        "metrics": performance.get("metrics") or [],
+        "notes": performance.get("notes") or [],
+        "driftSummary": drift,
+        "garminNativeTrainingEffect": {
+            "available": False,
+            "reason": "Garmin native aerobic/anaerobic training effect is not currently stored in the local activity database or FIT export parser.",
+        },
+        "usage": "Use this file for training-load and workout-effect context. Values are estimated from duration, heart rate, pace splits, and drift unless Garmin native training effect becomes available.",
+    }
+
+
+def _weather_summary_payload(settings: Settings, records: list[dict[str, Any]], activity: dict[str, Any]) -> dict[str, Any]:
+    temperatures = [_record_float(row, "temperature_c") for row in records if _record_float(row, "temperature_c")]
+    temperature_summary = {
+        "available": bool(temperatures),
+        "avgC": round(sum(temperatures) / len(temperatures), 1) if temperatures else None,
+        "minC": round(min(temperatures), 1) if temperatures else None,
+        "maxC": round(max(temperatures), 1) if temperatures else None,
+        "samples": len(temperatures),
+    }
+    return {
+        "available": bool(temperatures),
+        "activityId": _activity_id(activity),
+        "activityStartTime": activity.get("start_time"),
+        "source": "FIT record temperature_c" if temperatures else "unavailable",
+        "locationContext": activity_location_hint(activity, settings),
+        "externalWeather": external_weather_context(activity, settings),
+        "temperature": temperature_summary,
+        "feelsLikeC": {"available": False, "reason": "No feels-like source is collected by the current sync workflow."},
+        "humidityPct": {"available": False, "reason": "No humidity source is collected by the current sync workflow."},
+        "windSpeedMps": {"available": False, "reason": "No wind source is collected by the current sync workflow."},
+        "weather": {"available": False, "reason": "FIT weather-condition text is not collected by the current sync workflow."},
+        "usage": "Use FIT temperature when available; use externalWeather for humidity, wind, apparent temperature, and condition context when available.",
+    }
+
+
 def activity_analysis_artifacts(settings: Settings, payload: dict[str, Any]) -> dict[str, Any]:
     try:
         detail = _latest_activity_detail(settings, payload)
@@ -453,19 +712,25 @@ def activity_analysis_artifacts(settings: Settings, payload: dict[str, Any]) -> 
     latest_activity = (detail or {}).get("activity") or ((payload.get("activities") or [None])[0] or {})
     laps = (detail or {}).get("laps") or []
     record_rows, records_meta = _fit_record_rows(settings, latest_activity)
+    record_rows = _normalized_record_rows(record_rows, latest_activity)
     drift = _drift_summary(record_rows, records_meta)
     return {
         "activity": latest_activity,
+        "detail": detail or {},
         "laps": laps,
         "records": records_meta,
         "recordsCsv": _csv_from_rows(record_rows, FIT_RECORD_FIELDNAMES),
+        "records5sCsv": _records_5s_csv(record_rows),
+        "records5sAvailable": bool(record_rows),
         "aggregateFiles": {
-            "km_summary.csv": _km_summary_csv(record_rows),
+            "km_summary.csv": _km_summary_csv(record_rows, laps, latest_activity),
             "segment_summary.csv": _segment_summary_csv(laps, latest_activity),
-            "hr_zone_summary.csv": _hr_zone_summary_csv(record_rows),
+            "hr_zone_summary.csv": _hr_zone_summary_csv(record_rows, laps, latest_activity),
             "drift_summary.json": json.dumps(drift, ensure_ascii=False, indent=2),
         },
         "drift": drift,
+        "trainingEffect": _training_effect_payload(detail or {}, latest_activity, drift),
+        "weatherSummary": _weather_summary_payload(settings, record_rows, latest_activity),
         "mailStrategy": "records.csv is kept only in the report directory; GPT/MiMo should use these aggregate files instead of raw records.",
     }
 
@@ -480,6 +745,59 @@ def _health_report_payload(payload: dict[str, Any]) -> dict[str, Any]:
             "healthSummary uses recent 14-day averages and comparison windows where available.",
             "latestHealth is included only as a reference point, not as the primary trend basis.",
         ],
+    }
+
+
+def _latest_health_snapshot_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    health = payload.get("health") or {}
+    summary = payload.get("healthSummary") or {}
+    weight = payload.get("weight") or {}
+    body_scale = weight.get("bodyScale") or {}
+    return {
+        "generatedAt": payload.get("generatedAt"),
+        "latest": {
+            "steps": health.get("steps") or {},
+            "heartRate": health.get("heartRate") or {},
+            "hrv": health.get("hrv") or {},
+            "sleep": health.get("sleep") or {},
+            "spo2": health.get("spo2") or {},
+            "garminWeight": health.get("garminWeight") or {},
+            "bodyScale": body_scale.get("latest") or weight.get("latest") or {},
+        },
+        "recent14DayContext": {
+            "rangeLabel": summary.get("rangeLabel"),
+            "steps": {
+                "avgSteps": (summary.get("steps") or {}).get("avgSteps"),
+                "avgDistanceKm": (summary.get("steps") or {}).get("avgDistanceKm"),
+            },
+            "heartRate": {
+                "avgRestingHr": (summary.get("heartRate") or {}).get("avgRestingHr"),
+                "avgHr": (summary.get("heartRate") or {}).get("avgHr"),
+            },
+            "hrv": {
+                "avgLastNight": (summary.get("hrv") or {}).get("avgLastNight"),
+                "avgWeekly": (summary.get("hrv") or {}).get("avgWeekly"),
+            },
+            "sleep": {
+                "avgTotalSleepS": (summary.get("sleep") or {}).get("avgTotalSleepS"),
+                "avgSleepScore": (summary.get("sleep") or {}).get("avgSleepScore"),
+            },
+            "spo2": {
+                "avgSpo2": (summary.get("spo2") or {}).get("avgSpo2"),
+                "avgMinSpo2": (summary.get("spo2") or {}).get("avgMinSpo2"),
+            },
+        },
+        "usage": "Small email-first health snapshot. Use health_summary.json and long_range_health_daily.csv for trend analysis.",
+    }
+
+
+def _one_time_context_payload(one_time: dict[str, Any]) -> dict[str, Any]:
+    prompt = str(one_time.get("prompt") or "")
+    return {
+        "active": bool(prompt),
+        "prompt": prompt,
+        "createdAt": one_time.get("createdAt") or "",
+        "usage": "Personal fatigue/status and next training plan for this email. active=false means no subjective note was provided before sending.",
     }
 
 
@@ -548,18 +866,22 @@ def _attachment_readme(records_meta: dict[str, Any], one_time: dict[str, Any] | 
         "| segment_summary.csv | 最新运动尚未邮件发送过时发送；训练分段/lap 聚合结构摘要 | 单次运动重点 |",
         "| hr_zone_summary.csv | 最新运动尚未邮件发送过时发送；心率区间时间、距离、占比 | 单次运动重点 |",
         "| drift_summary.json | 最新运动尚未邮件发送过时发送；前后半程配速、心率、功率漂移 | 单次运动重点 |",
+        "| records_5s.csv | 最新运动尚未邮件发送过且 FIT 逐点数据可用时发送；5 秒采样明细 | 可选细粒度 |",
+        "| training_effect.json | 最新运动尚未邮件发送过时发送；训练负荷、强度、配速稳定性、心率漂移 | 单次运动重点 |",
+        "| weather_summary.json | 最新运动尚未邮件发送过时发送；从 FIT 温度提取天气上下文，未采集字段会标记 unavailable | 单次运动重点 |",
         "| activity_summary.json / laps.csv | 报告目录保留，不随邮件发送 | 与正文和聚合文件重复 |",
         "| records.csv | 最新单次运动从 FIT 解析出的秒级/采样点数据 | 仅保留在报告目录，不随邮件发送 |",
         "| health_summary.json | 近 14 天睡眠、HRV、静息心率、血氧、体重等趋势摘要 | 很重要 |",
+        "| latest_health_snapshot.json | 最新健康与体脂称小快照，避免只读 health_summary.json 时上下文过大 | 很重要 |",
         "| long_range_activity_daily.csv | 近 120 天每日运动聚合数据 | 很重要 |",
         "| long_range_health_daily.csv | 近 120 天每日健康聚合数据 | 很重要 |",
         "| long_range_period_summary.json | 近 120 天周/月汇总和总体趋势 | 很重要 |",
         "| weight.csv | 最近体脂称/体重记录 | 可选 |",
         "| recent_activities.csv / daily_distance.csv / sync_result.json | 报告目录保留，不随邮件发送 | 正文和长期聚合已覆盖 |",
-        "| one_time_context.json | 本次个人状态与下次训练计划，仅当你填写临时提示词时存在 | 可选 |",
+        "| one_time_context.json | 本次个人状态与下次训练计划；每封邮件都会发送，未填写时 active=false | 可选 |",
         "",
         f"records.csv 解析状态：{json.dumps(records_meta, ensure_ascii=False)}",
-        "邮件发送策略：records.csv 太大且 Gmail/GPT 经常无法完整读取；单次运动只发送聚合后的 km/segment/hr-zone/drift 文件。",
+        "邮件发送策略：records.csv 太大且 Gmail/GPT 经常无法完整读取；单次运动发送 km/segment/hr-zone/drift/5s/training/weather 等可读摘要。",
         f"临时提示词状态：{'已随本次邮件提供' if one_time.get('prompt') else '无'}",
         "",
     ])
@@ -620,10 +942,16 @@ def _summary_markdown(
         f"- Muscle mass: {weight.get('MuscleMass') or weight.get('muscle_mass_kg') or ''}",
         "",
         "## Latest Health Keys",
-        f"- Steps: {bool(health.get('steps'))}",
-        f"- Sleep: {bool(health.get('sleep'))}",
-        f"- HRV: {bool(health.get('hrv'))}",
-        f"- SpO2: {bool(health.get('spo2'))}",
+        f"- Steps: {(health.get('steps') or {}).get('steps', '')} on {(health.get('steps') or {}).get('date', '')}",
+        f"- Sleep score: {(health.get('sleep') or {}).get('sleep_score', '')}; total sleep seconds: {(health.get('sleep') or {}).get('total_sleep_s', '')}",
+        f"- HRV last night: {(health.get('hrv') or {}).get('last_night_avg', '')}; status: {(health.get('hrv') or {}).get('status', '')}",
+        f"- Resting HR: {(health.get('heartRate') or {}).get('resting_hr', '')}; SpO2 avg: {(health.get('spo2') or {}).get('avg_spo2', '')}",
+        "",
+        "## 邮件附件读取建议",
+        "- 单次运动优先读 km_summary.csv、segment_summary.csv、hr_zone_summary.csv、drift_summary.json、training_effect.json；如果 records_5s.csv 存在，再用于细节复盘。",
+        "- 天气/温度上下文读 weather_summary.json；没有采集来源的湿度、风速、体感温度会标记 unavailable，不要当作缺失附件。",
+        "- 健康状态先读 latest_health_snapshot.json，再用 health_summary.json 和 long_range_health_daily.csv 看趋势。",
+        "- 主观疲劳/下次训练计划读 one_time_context.json；active=false 表示本次没有填写。",
         "",
     ])
     if one_time.get("prompt"):
@@ -633,7 +961,7 @@ def _summary_markdown(
             "",
         ])
     lines.extend([
-        "Use the attached uncompressed JSON/CSV files for detailed analysis. Prefer km_summary.csv, segment_summary.csv, hr_zone_summary.csv, and drift_summary.json over raw records.csv.",
+        "Use the attached uncompressed JSON/CSV files for detailed analysis. Prefer km_summary.csv, segment_summary.csv, hr_zone_summary.csv, drift_summary.json, training_effect.json, and weather_summary.json over raw records.csv.",
         "If latest activity aggregate files are absent, the latest activity has already been sent before; use long-range trend files for historical analysis.",
         "There is no zip archive in this email.",
         "",
@@ -665,7 +993,7 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
     latest_activity = analysis_artifacts["activity"]
     latest_activity_id = _activity_id(latest_activity)
     last_sent_activity_id = str((load_mail_status(settings) or {}).get("lastActivityId") or "")
-    latest_activity_included = bool(latest_activity_id and latest_activity_id != last_sent_activity_id)
+    latest_activity_included = bool(latest_activity_id and (latest_activity_id != last_sent_activity_id or correction))
     summary = _summary_markdown(
         payload,
         sync_result,
@@ -677,7 +1005,15 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
     laps = analysis_artifacts["laps"]
     records_meta = analysis_artifacts["records"]
     records_csv = analysis_artifacts["recordsCsv"]
-    aggregate_names = ["km_summary.csv", "segment_summary.csv", "hr_zone_summary.csv", "drift_summary.json"]
+    aggregate_names = [
+        "km_summary.csv",
+        "segment_summary.csv",
+        "hr_zone_summary.csv",
+        "drift_summary.json",
+        "records_5s.csv",
+        "training_effect.json",
+        "weather_summary.json",
+    ]
     activity_summary = {
         "activity": latest_activity,
         "laps": laps,
@@ -687,6 +1023,7 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
         "records": records_meta,
         "mailStrategy": "latest activity aggregate files are attached only once per activity_id; records.csv is kept in the report directory only.",
         "aggregates": aggregate_names,
+        "records5sAvailable": bool(analysis_artifacts.get("records5sAvailable")),
         "latestActivityIncludedInMail": latest_activity_included,
         "lastSentActivityId": last_sent_activity_id,
     }
@@ -700,7 +1037,12 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
     _write_text(build_dir / "hr_zone_summary.csv", analysis_artifacts["aggregateFiles"]["hr_zone_summary.csv"])
     _write_text(build_dir / "drift_summary.json", analysis_artifacts["aggregateFiles"]["drift_summary.json"])
     _write_text(build_dir / "records.csv", records_csv)
+    if analysis_artifacts.get("records5sAvailable"):
+        _write_text(build_dir / "records_5s.csv", str(analysis_artifacts.get("records5sCsv") or ""))
+    _write_json(build_dir / "training_effect.json", analysis_artifacts["trainingEffect"])
+    _write_json(build_dir / "weather_summary.json", analysis_artifacts["weatherSummary"])
     _write_json(build_dir / "health_summary.json", _health_report_payload(payload))
+    _write_json(build_dir / "latest_health_snapshot.json", _latest_health_snapshot_payload(payload))
     _write_text(build_dir / "recent_activities.csv", activities_csv(settings))
     _write_text(build_dir / "daily_distance.csv", _daily_distance_csv(payload))
     _write_text(build_dir / "long_range_activity_daily.csv", _long_range_activity_daily_csv(payload))
@@ -719,12 +1061,7 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
     })
     _write_text(build_dir / "weight.csv", _weight_csv(payload))
     _write_json(build_dir / "sync_result.json", sync_result or payload.get("lastRun") or {})
-    if mail_one_time.get("prompt"):
-        _write_json(build_dir / "one_time_context.json", {
-            "prompt": mail_one_time.get("prompt"),
-            "createdAt": mail_one_time.get("createdAt"),
-            "usage": "本文件来自服务器临时提示词。邮件成功发送并且 AI 已使用后，服务器临时状态会自动删除。",
-        })
+    _write_json(build_dir / "one_time_context.json", _one_time_context_payload(mail_one_time))
 
     files = [
         {
@@ -739,8 +1076,6 @@ def generate_report(settings: Settings, sync_result: dict | None = None) -> dict
     attachment_names = set(CORE_MAIL_ATTACHMENT_NAMES)
     if latest_activity_included:
         attachment_names.update(LATEST_ACTIVITY_ATTACHMENT_NAMES)
-    if mail_one_time.get("prompt"):
-        attachment_names.add("one_time_context.json")
     attachments = [item for item in files if item["name"] in attachment_names]
     return {
         "ok": True,

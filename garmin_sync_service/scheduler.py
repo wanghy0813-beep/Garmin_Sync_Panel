@@ -10,6 +10,7 @@ from .config import Settings
 from .dashboard import dashboard_payload
 from .reporting import generate_report, send_report_email
 from .sync_runner import SyncRunner
+from .system_status import record_ai_status, record_mail_status, record_report_status, record_scheduler_status
 
 
 class DailyScheduler:
@@ -61,18 +62,26 @@ class DailyScheduler:
                         )
                     report = generate_report(self.settings, sync_result)
                     mail = send_report_email(self.settings, report)
-                    self._write_state({
+                    state_payload = {
                         "lastRunDate": today,
                         "lastRunAt": datetime.now().isoformat(timespec="seconds"),
                         "syncOk": sync_result.get("ok"),
                         "ai": ai,
                         "report": report,
                         "mail": mail,
-                    })
+                    }
+                    self._write_state(state_payload)
+                    record_scheduler_status(self.settings, state_payload)
+                    if ai:
+                        record_ai_status(self.settings, ai)
+                    record_report_status(self.settings, report)
+                    record_mail_status(self.settings, mail)
             except Exception as exc:
-                self._write_state({
+                state_payload = {
                     **self._state(),
                     "lastErrorAt": datetime.now().isoformat(timespec="seconds"),
                     "lastError": str(exc),
-                })
+                }
+                self._write_state(state_payload)
+                record_scheduler_status(self.settings, state_payload)
             self._stop.wait(60)

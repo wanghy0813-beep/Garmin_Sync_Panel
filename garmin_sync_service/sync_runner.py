@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import Settings
+from .system_status import record_sync_result
 
 
 STEP_LABELS = {
@@ -244,6 +245,7 @@ class SyncRunner:
                     json.dumps(payload, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
+                record_sync_result(self.settings, payload)
                 self._set_status(
                     running=False,
                     state="failed",
@@ -261,6 +263,7 @@ class SyncRunner:
                 "results": [asdict(item) for item in results],
             }
             self.settings.last_run_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            record_sync_result(self.settings, payload)
             ok = bool(payload["ok"])
             self._set_status(
                 running=False,

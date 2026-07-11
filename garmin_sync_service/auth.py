@@ -8,7 +8,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -154,6 +154,9 @@ class LocalAuthClient:
             },
         }
 
+    async def me(self, access_token: str) -> dict[str, Any]:
+        return {"ok": True, "user": (await self.introspect(access_token)).get("user") or {}}
+
     def session_tokens(self, payload: dict[str, Any]) -> SessionTokens:
         session = payload.get("session") or {}
         return SessionTokens(
@@ -174,6 +177,32 @@ class LocalAuthClient:
 class AccountClient:
     def __init__(self, settings: Settings):
         self.settings = settings
+
+    def _account_origin(self) -> str:
+        parsed = urlparse(self.settings.account_auth_base_url)
+        if not parsed.scheme or not parsed.netloc:
+            return ""
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    def _absolute_account_url(self, value: str) -> str:
+        url = str(value or "").strip()
+        if not url or url.startswith(("https://", "http://", "data:")):
+            return url
+        if url.startswith("/"):
+            return f"{self._account_origin()}{url}" if self._account_origin() else url
+        return url
+
+    def _normalize_user_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        user = payload.get("user")
+        if isinstance(user, dict):
+            avatar_url = user.get("avatarUrl")
+            if avatar_url:
+                user = {**user, "avatarUrl": self._absolute_account_url(str(avatar_url))}
+                payload = {**payload, "user": user}
+        avatar_url = payload.get("avatarUrl")
+        if avatar_url:
+            payload = {**payload, "avatarUrl": self._absolute_account_url(str(avatar_url))}
+        return payload
 
     async def _request(
         self,
@@ -202,18 +231,21 @@ class AccountClient:
         if response.status_code >= 400 or payload.get("ok") is False:
             error = payload.get("error") or {}
             raise AuthError(response.status_code, error.get("message") or payload.get("message") or "account request failed", payload)
-        return payload
+        return self._normalize_user_payload(payload)
 
     def sso_authorize_url(self, *, state: str, code_challenge: str, redirect_uri: str) -> str:
         if not self.settings.account_sso_authorize_url:
             raise AuthError(500, "ACCOUNT_SSO_AUTHORIZE_URL is not configured")
-        params = urlencode({
+        params = {
             "client_id": self.settings.account_web_client_id,
             "redirect_uri": redirect_uri,
             "state": state,
             "code_challenge": code_challenge,
             "code_challenge_method": "S256",
-        })
+        }
+        if self.settings.account_sso_theme:
+            params["theme"] = self.settings.account_sso_theme
+        params = urlencode(params)
         return f"{self.settings.account_sso_authorize_url}?{params}"
 
     async def exchange_sso_code(self, *, code: str, code_verifier: str, redirect_uri: str) -> dict[str, Any]:
@@ -231,7 +263,7 @@ class AccountClient:
         if response.status_code >= 400 or payload.get("ok") is False:
             error = payload.get("error") or {}
             raise AuthError(response.status_code, error.get("message") or payload.get("message") or "SSO token exchange failed", payload)
-        return payload
+        return self._normalize_user_payload(payload)
 
     async def captcha(self) -> dict[str, Any]:
         return await self._request("GET", "/captcha")
@@ -278,6 +310,9 @@ class AccountClient:
             json={"token": access_token},
             service_client=True,
         )
+
+    async def me(self, access_token: str) -> dict[str, Any]:
+        return await self._request("GET", "/me", token=access_token)
 
     def session_tokens(self, payload: dict[str, Any]) -> SessionTokens:
         session = payload.get("session") or {}

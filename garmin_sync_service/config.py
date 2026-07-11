@@ -62,6 +62,7 @@ class Settings:
     account_sso_token_url: str
     account_redirect_uri: str
     account_profile_url: str
+    account_sso_theme: str
 
     cookie_secure: bool
     cookie_name_access: str
@@ -140,6 +141,7 @@ class Settings:
                 _join_url(public_base_url, "/auth/callback") if public_base_url else "",
             ),
             account_profile_url=os.environ.get("ACCOUNT_PROFILE_URL", _join_url(account_sso_base_url, "/account/profile")),
+            account_sso_theme=os.environ.get("ACCOUNT_SSO_THEME", "ink").strip().lower(),
             cookie_secure=_bool(os.environ.get("COOKIE_SECURE"), True),
             cookie_name_access=os.environ.get("COOKIE_NAME_ACCESS", "garmin_sync_access_token"),
             cookie_name_refresh=os.environ.get("COOKIE_NAME_REFRESH", "garmin_sync_refresh_token"),

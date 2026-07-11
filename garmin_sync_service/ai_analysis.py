@@ -11,6 +11,7 @@ import httpx
 from .config import Settings
 from .one_time_prompt import load_one_time_prompt, mark_one_time_prompt_used
 from .preferences import load_personal_profile
+from .location_context import activity_location_hint
 
 
 def latest_ai_analysis(settings: Settings) -> dict[str, Any]:
@@ -26,7 +27,248 @@ def latest_ai_analysis(settings: Settings) -> dict[str, Any]:
     payload["cards"] = _content_cards(payload.get("content", ""), payload.get("cards"))
     payload["calendarCards"] = _content_calendar_cards(payload.get("content", ""), payload.get("calendarCards"))
     payload["heartRateThresholds"] = _content_heart_rate_thresholds(payload.get("content", ""), payload.get("heartRateThresholds"))
+    payload["activityPerformanceAdvice"] = _content_activity_performance_advice(
+        payload.get("content", ""),
+        payload.get("activityPerformanceAdvice"),
+    )
     return payload
+
+
+def activity_performance_advice_if_needed(
+    settings: Settings,
+    activity: dict[str, Any],
+    performance: dict[str, Any],
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    compact_payload = _activity_advice_input(settings, activity, performance)
+    fingerprint = _fingerprint(compact_payload)
+    cache_path = _activity_advice_cache_path(settings, str(activity.get("activity_id") or ""), fingerprint)
+    if not force and cache_path.exists():
+        cached = _read_activity_advice_cache(cache_path)
+        if cached:
+            return {**cached, "cached": True}
+    result = _generate_activity_performance_advice(settings, compact_payload, fingerprint)
+    if result.get("ok") is True:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            cache_path.chmod(0o600)
+        except OSError:
+            pass
+    return result
+
+
+def _activity_advice_cache_path(settings: Settings, activity_id: str, fingerprint: str):
+    safe_id = "".join(ch for ch in activity_id if ch.isalnum() or ch in {"-", "_"})[:80] or "activity"
+    return settings.runtime_dir / "activity_ai_advice" / f"{safe_id}-{fingerprint[:16]}.json"
+
+
+def _read_activity_advice_cache(path) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) and payload.get("ok") is True else {}
+
+
+def _activity_advice_input(settings: Settings, activity: dict[str, Any], performance: dict[str, Any]) -> dict[str, Any]:
+    derived = activity.get("derived") or {}
+    return {
+        "schemaVersion": "activity-performance-advice-v1",
+        "personalProfile": load_personal_profile(settings),
+        "heartRateThresholdContext": _compact_hr_context(_heart_rate_threshold_context(settings)),
+        "recentComparableActivities": _recent_comparable_activities(settings, activity),
+        "activity": {
+            "sportType": activity.get("sport_type") or activity.get("sportType"),
+            "name": activity.get("name"),
+            "locationContext": activity_location_hint(activity, settings),
+            "startTime": activity.get("start_time") or activity.get("startTime"),
+            "distanceKm": derived.get("distanceKm"),
+            "durationMin": derived.get("durationMin"),
+            "paceSecPerKm": derived.get("paceSecPerKm"),
+            "avgHr": activity.get("avg_hr") or activity.get("avgHr"),
+            "maxHr": activity.get("max_hr") or activity.get("maxHr"),
+            "avgCadence": activity.get("avg_cadence") or activity.get("avgCadence"),
+            "calories": activity.get("calories"),
+            "elevationGainM": derived.get("elevationGainM") or activity.get("elevation_gain_m"),
+        },
+        "performanceAnalysis": {
+            "source": performance.get("source"),
+            "summary": performance.get("summary"),
+            "metrics": performance.get("metrics"),
+            "intensityDistribution": performance.get("intensityDistribution"),
+            "splitQuality": performance.get("splitQuality"),
+            "chartRows": (performance.get("chartRows") or [])[:40],
+            "localNotes": performance.get("notes"),
+        },
+    }
+
+
+def _generate_activity_performance_advice(settings: Settings, compact_payload: dict[str, Any], fingerprint: str) -> dict[str, Any]:
+    if not settings.mimo_api_key:
+        return {
+            "configured": False,
+            "ok": False,
+            "source": "local_fallback",
+            "message": "MIMO_API_KEY is not configured",
+            "inputFingerprint": fingerprint,
+            "generatedAt": datetime.now().isoformat(timespec="seconds"),
+        }
+    body = {
+        "model": settings.mimo_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "你是严谨的跑步和耐力训练分析助手。只基于用户提供的结构化运动数据分析，"
+                    "不要输出医疗诊断，不要编造没有提供的传感器数据。输出中文 JSON。"
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "请为这一次运动生成更个性化的专业分析提示。只输出 JSON 对象，不要 Markdown，不要代码块。"
+                    "JSON schema：{\"title\":\"一句短标题\","
+                    "\"focus\":\"本次训练重点，例如配速控制/阈值刺激/恢复跑\","
+                    "\"risk\":\"低|中|高\","
+                    "\"notes\":[\"3-5 条具体、非重复、可执行建议，每条 10-34 个中文\"],"
+                    "\"nextWorkout\":\"一句下一次训练建议\","
+                    "\"metricNotes\":{\"训练负荷\":\"最多 22 个中文\","
+                    "\"配速稳定性\":\"最多 22 个中文\","
+                    "\"心率漂移\":\"最多 22 个中文\","
+                    "\"最快/最慢公里\":\"最多 22 个中文\"},"
+                    "\"dataConfidence\":\"low|medium|high\"}。"
+                    "notes 必须结合配速稳定性、心率漂移、强度分布、前后半程、个人背景判断，"
+                    "recentComparableActivities 只用于判断这次相对近期是否偏快、偏累或偏稳；"
+                    "heartRateThresholdContext 只用于判断强度区间，不要套用年龄公式；"
+                    "metricNotes 是指标卡下方短文案，要解释本次数值含义，不要复述指标名。"
+                    "不要复述固定模板，不要每次都说同样的泛泛建议。\n\n"
+                    + json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":"))
+                ),
+            },
+        ],
+        "max_completion_tokens": 700,
+        "temperature": 0.55,
+        "top_p": 0.9,
+        "stream": False,
+        "thinking": {"type": "disabled"},
+    }
+    try:
+        response = httpx.post(
+            settings.mimo_api_url,
+            headers={"api-key": settings.mimo_api_key, "Content-Type": "application/json"},
+            json=body,
+            timeout=min(settings.request_timeout_seconds, 12),
+        )
+        data = response.json() if response.content else {}
+        if response.status_code >= 400:
+            return {
+                "configured": True,
+                "ok": False,
+                "source": "ai_json",
+                "message": data.get("error", {}).get("message") or data.get("message") or "MiMo request failed",
+                "generatedAt": datetime.now().isoformat(timespec="seconds"),
+                "inputFingerprint": fingerprint,
+            }
+        content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    except Exception as exc:
+        return {
+            "configured": True,
+            "ok": False,
+            "source": "ai_json",
+            "message": f"单次运动 AI 建议失败：{exc}",
+            "generatedAt": datetime.now().isoformat(timespec="seconds"),
+            "inputFingerprint": fingerprint,
+        }
+    advice = _sanitize_activity_advice(content)
+    if not advice.get("notes"):
+        return {
+            "configured": True,
+            "ok": False,
+            "source": "ai_json",
+            "message": "单次运动 AI 建议 JSON 不可用",
+            "generatedAt": datetime.now().isoformat(timespec="seconds"),
+            "inputFingerprint": fingerprint,
+        }
+    return {
+        "configured": True,
+        "ok": True,
+        "source": "ai_json",
+        "provider": "xiaomi-mimo",
+        "model": settings.mimo_model,
+        "generatedAt": datetime.now().isoformat(timespec="seconds"),
+        "inputFingerprint": fingerprint,
+        "title": advice.get("title"),
+        "focus": advice.get("focus"),
+        "risk": advice.get("risk"),
+        "notes": advice.get("notes"),
+        "nextWorkout": advice.get("nextWorkout"),
+        "metricNotes": advice.get("metricNotes"),
+        "dataConfidence": advice.get("dataConfidence"),
+        "usage": data.get("usage"),
+    }
+
+
+def _compact_hr_context(context: dict[str, Any]) -> dict[str, Any]:
+    if not context:
+        return {}
+    return {
+        "recordScope": context.get("recordScope"),
+        "activityCount": context.get("activityCount"),
+        "avgHrPercentiles": context.get("avgHrPercentiles"),
+        "maxHrPercentiles": context.get("maxHrPercentiles"),
+        "lapHeartRate": context.get("lapHeartRate"),
+    }
+
+
+def _recent_comparable_activities(settings: Settings, activity: dict[str, Any]) -> list[dict[str, Any]]:
+    if not settings.activity_db_path.exists():
+        return []
+    sport = str(activity.get("sport_type") or activity.get("sportType") or "").lower()
+    activity_id = str(activity.get("activity_id") or activity.get("activityId") or "")
+    try:
+        conn = sqlite3.connect(str(settings.activity_db_path))
+        conn.row_factory = sqlite3.Row
+    except Exception:
+        return []
+    try:
+        rows = [dict(row) for row in conn.execute(
+            """
+            SELECT activity_id, start_time, sport_type, distance_m, duration_s, avg_pace_s_per_km, avg_hr, max_hr, elevation_gain_m
+            FROM activities
+            WHERE activity_id != ?
+            ORDER BY start_time DESC
+            LIMIT 40
+            """,
+            (activity_id,),
+        ).fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+    comparable = []
+    for row in rows:
+        row_sport = str(row.get("sport_type") or "").lower()
+        if sport and row_sport and sport not in row_sport and row_sport not in sport:
+            continue
+        distance_km = float(row.get("distance_m") or 0) / 1000.0
+        duration_s = float(row.get("duration_s") or 0)
+        pace = float(row.get("avg_pace_s_per_km") or 0)
+        if not pace and distance_km > 0 and duration_s > 0:
+            pace = duration_s / distance_km
+        comparable.append({
+            "date": str(row.get("start_time") or "")[:10],
+            "distanceKm": round(distance_km, 2),
+            "durationMin": round(duration_s / 60.0, 1) if duration_s else None,
+            "paceSecPerKm": round(pace, 1) if pace else None,
+            "avgHr": row.get("avg_hr"),
+            "maxHr": row.get("max_hr"),
+            "elevationGainM": row.get("elevation_gain_m"),
+        })
+        if len(comparable) >= 12:
+            break
+    return comparable
 
 
 def _is_stale(settings: Settings, generated_at: str | None) -> bool:
@@ -51,6 +293,7 @@ def _analysis_input(settings: Settings, payload: dict[str, Any]) -> dict[str, An
     one_time = load_one_time_prompt(settings)
     recent_activities = [
         {
+            "activityId": item.get("activity_id") or item.get("activityId"),
             "sportType": item.get("sport_type"),
             "startTime": item.get("start_time"),
             "distanceKm": (item.get("derived") or {}).get("distanceKm"),
@@ -66,7 +309,7 @@ def _analysis_input(settings: Settings, payload: dict[str, Any]) -> dict[str, An
         "analysisSchemaVersion": "cards-thresholds-v1",
         "generatedAt": payload.get("generatedAt"),
         "personalProfile": load_personal_profile(settings),
-        "heartRateThresholdContext": _heart_rate_threshold_context(settings),
+        "heartRateThresholdContext": _compact_hr_context(_heart_rate_threshold_context(settings)),
         "oneTimeContext": {
             "prompt": one_time.get("prompt") if one_time.get("active") and not one_time.get("aiUsed") else "",
             "usage": "只用于本次 AI 建议和本次邮件发送，使用后从服务器临时状态删除。",
@@ -78,17 +321,17 @@ def _analysis_input(settings: Settings, payload: dict[str, Any]) -> dict[str, An
             "bySport": stats.get("bySport"),
             "dailyDistance": stats.get("dailyDistance"),
         },
-        "healthSummary": health,
+        "healthSummary": _compact_summary_dict(health),
         "longRangeContext": {
             "days": long_range.get("days"),
             "startDate": long_range.get("startDate"),
             "endDate": long_range.get("endDate"),
-            "summary": long_range.get("summary"),
-            "activityDaily": (long_range.get("activityDaily") or [])[-120:],
-            "activityWeekly": long_range.get("activityWeekly") or [],
-            "activityMonthly": long_range.get("activityMonthly") or [],
-            "healthDaily": (long_range.get("healthDaily") or [])[-120:],
-            "weight": long_range.get("weight") or [],
+            "summary": _compact_long_range_summary(long_range.get("summary") or {}),
+            "activityDaily": _compact_activity_daily((long_range.get("activityDaily") or [])[-45:]),
+            "activityWeekly": (long_range.get("activityWeekly") or [])[-16:],
+            "activityMonthly": (long_range.get("activityMonthly") or [])[-12:],
+            "healthDaily": _compact_health_daily((long_range.get("healthDaily") or [])[-45:]),
+            "weight": _compact_weight_series((long_range.get("weight") or [])[-60:]),
             "recentActivities": [
                 {
                     "sportType": item.get("sportType"),
@@ -111,7 +354,7 @@ def _analysis_input(settings: Settings, payload: dict[str, Any]) -> dict[str, An
                 "latest": (weight.get("bodyScale") or {}).get("latest"),
                 "changes": (weight.get("bodyScale") or {}).get("changes"),
                 "analysis": (weight.get("bodyScale") or {}).get("analysis"),
-                "series": ((weight.get("bodyScale") or {}).get("series") or [])[-120:],
+                "series": _compact_weight_series(((weight.get("bodyScale") or {}).get("series") or [])[-60:]),
             },
             "recent": (weight.get("recent") or [])[:8],
         },
@@ -128,6 +371,97 @@ def _analysis_input(settings: Settings, payload: dict[str, Any]) -> dict[str, An
 def _fingerprint(compact_payload: dict[str, Any]) -> str:
     raw = json.dumps(compact_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _estimated_tokens(text: str) -> int:
+    # Rough mixed Chinese/English estimate for UI observability, not provider billing.
+    return max(1, int(len(str(text or "")) / 1.8))
+
+
+def _pick_compact(row: dict[str, Any], keys: list[str]) -> dict[str, Any]:
+    return {key: row.get(key) for key in keys if row.get(key) not in (None, "", [], {})}
+
+
+def _compact_activity_daily(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    keys = ["date", "label", "distanceKm", "durationMin", "activities", "avgPaceSecPerKm", "avgHr", "calories", "elevationGainM"]
+    return [_pick_compact(row, keys) for row in rows if isinstance(row, dict)]
+
+
+def _compact_health_daily(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    keys = [
+        "date",
+        "steps",
+        "distanceKm",
+        "restingHr",
+        "avgHr",
+        "hrvLastNightAvg",
+        "sleepHours",
+        "spo2Avg",
+        "stressAvg",
+        "bodyBattery",
+    ]
+    return [_pick_compact(row, keys) for row in rows if isinstance(row, dict)]
+
+
+def _compact_weight_series(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    keys = ["date", "Weight", "weightKg", "BodyFat", "bodyFatPct", "MuscleMass", "muscleMassKg", "BMI", "Water", "score"]
+    return [_pick_compact(row, keys) for row in rows if isinstance(row, dict)]
+
+
+def _compact_summary_dict(value: Any, *, depth: int = 0) -> Any:
+    if not isinstance(value, dict):
+        return value
+    blocked = {
+        "series",
+        "daily",
+        "records",
+        "rows",
+        "items",
+        "recent",
+        "previousRange",
+        "currentRange",
+        "comparisonLabel",
+        "latestRows",
+        "raw",
+    }
+    out: dict[str, Any] = {}
+    for key, item in value.items():
+        if key in blocked:
+            continue
+        if isinstance(item, (str, int, float, bool)) or item is None:
+            out[key] = item
+        elif isinstance(item, list):
+            compact_items = [row for row in item[:6] if isinstance(row, (str, int, float, bool))]
+            if compact_items:
+                out[key] = compact_items
+        elif isinstance(item, dict):
+            if key == "trend":
+                out[key] = _pick_compact(
+                    item,
+                    ["direction", "label", "change", "changePct", "firstAvg", "lastAvg", "delta", "unit"],
+                )
+            elif depth < 2:
+                compact = _compact_summary_dict(item, depth=depth + 1)
+                if compact:
+                    out[key] = compact
+    return out
+
+
+def _compact_long_range_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(summary, dict):
+        return {}
+    return {
+        key: compact
+        for key, compact in {
+            "startDate": summary.get("startDate"),
+            "endDate": summary.get("endDate"),
+            "days": summary.get("days"),
+            "activity": _compact_summary_dict(summary.get("activity") or {}),
+            "health": _compact_summary_dict(summary.get("health") or {}),
+            "weight": _compact_summary_dict(summary.get("weight") or {}),
+        }.items()
+        if compact not in (None, "", [], {})
+    }
 
 
 def _percentile(values: list[float], pct: float) -> float | None:
@@ -258,6 +592,16 @@ def generate_ai_analysis(
 
     compact_payload = _analysis_input(settings, payload)
     input_fingerprint = input_fingerprint or _fingerprint(compact_payload)
+    compact_json = json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":"))
+    context_usage = {
+        "scope": "daily_dashboard_calendar_activity_advice",
+        "inputChars": len(compact_json),
+        "estimatedInputTokens": _estimated_tokens(compact_json),
+        "maxCompletionTokens": 3200,
+        "recentActivities": len(compact_payload.get("recentActivities") or []),
+        "longRangeActivityDays": len((compact_payload.get("longRangeContext") or {}).get("activityDaily") or []),
+        "longRangeHealthDays": len((compact_payload.get("longRangeContext") or {}).get("healthDaily") or []),
+    }
     body = {
         "model": settings.mimo_model,
         "messages": [
@@ -293,6 +637,16 @@ def generate_ai_analysis(
                     "\"zones\":[{\"key\":\"recovery|low|aerobic|tempo|threshold|high\","
                     "\"label\":\"中文区间名\",\"minHr\":0,\"maxHr\":999,\"purpose\":\"训练用途\"}],"
                     "\"notes\":\"一句使用注意\"},"
+                    "\"activityPerformanceAdvice\":[{\"activityId\":\"recentActivities 中的 activityId\","
+                    "\"title\":\"一句短标题\",\"focus\":\"本次训练重点\","
+                    "\"risk\":\"低|中|高\","
+                    "\"notes\":[\"2-3 条具体、非重复、可执行建议，每条 10-34 个中文\"],"
+                    "\"nextWorkout\":\"一句下一次训练建议\","
+                    "\"metricNotes\":{\"训练负荷\":\"最多 22 个中文\","
+                    "\"配速稳定性\":\"最多 22 个中文\","
+                    "\"心率漂移\":\"最多 22 个中文\","
+                    "\"最快/最慢公里\":\"最多 22 个中文\"},"
+                    "\"dataConfidence\":\"low|medium|high\"}],"
                     "\"sections\":[{\"title\":\"总体状态\","
                     "\"items\":[{\"label\":\"要点名\",\"text\":\"一句具体建议或发现\","
                     "\"tone\":\"good|warn|neutral\"}]}]}。"
@@ -309,14 +663,18 @@ def generate_ai_analysis(
                     "heartRateThresholds 必须根据 heartRateThresholdContext 中的全量运动记录心率分布、"
                     "配速-心率关系、长距离和高心率训练记录动态估计，不要套用通用年龄公式；"
                     "输出 5-6 个连续且不重叠的心率区间，threshold/high 区间要谨慎，不要过低。"
+                    "activityPerformanceAdvice 必须为 recentActivities 前 3-4 条生成，优先覆盖最新运动；"
+                    "如果 latestActivityAggregateFiles.files 中有 km_summary、segment_summary、hr_zone_summary、drift_summary，"
+                    "最新运动的文案必须结合这些聚合文件体现分段、心率漂移、强度分布和节奏质量；"
+                    "不要为没有 activityId 的运动生成条目。"
                     "固定 5 个 section：总体状态、运动趋势、恢复与健康趋势、本次训练评估、下一步建议。"
                     "本次训练评估必须针对 latestActivity 和 oneTimeContext 给出，不要泛泛而谈。"
                     "每节 1-3 条，优先指出趋势、风险信号和行动建议。\n\n"
-                    + json.dumps(compact_payload, ensure_ascii=False, separators=(",", ":"))
+                    + compact_json
                 ),
             },
         ],
-        "max_completion_tokens": 1600,
+        "max_completion_tokens": 3200,
         "temperature": 0.3,
         "top_p": 0.9,
         "stream": False,
@@ -327,7 +685,7 @@ def generate_ai_analysis(
             settings.mimo_api_url,
             headers={"api-key": settings.mimo_api_key, "Content-Type": "application/json"},
             json=body,
-            timeout=settings.request_timeout_seconds,
+            timeout=max(settings.request_timeout_seconds, 60),
         )
         data = response.json() if response.content else {}
         if response.status_code >= 400:
@@ -352,21 +710,31 @@ def generate_ai_analysis(
             "inputFingerprint": input_fingerprint,
         }
 
+    sections = _content_sections(content)
+    cards = _content_cards(content)
+    calendar_cards = _content_calendar_cards(content)
+    thresholds = _content_heart_rate_thresholds(content)
+    activity_advice = _content_activity_performance_advice(content)
+    structured_ok = bool(sections or cards or calendar_cards or activity_advice)
     result = {
         "configured": True,
-        "ok": True,
+        "ok": structured_ok,
         "provider": "xiaomi-mimo",
         "model": settings.mimo_model,
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
         "sourceFinishedAt": source_finished_at,
         "inputFingerprint": input_fingerprint,
         "content": content,
-        "sections": _content_sections(content),
-        "cards": _content_cards(content),
-        "calendarCards": _content_calendar_cards(content),
-        "heartRateThresholds": _content_heart_rate_thresholds(content),
+        "sections": sections,
+        "cards": cards,
+        "calendarCards": calendar_cards,
+        "heartRateThresholds": thresholds,
+        "activityPerformanceAdvice": activity_advice,
+        "contextUsage": context_usage,
         "usage": data.get("usage"),
     }
+    if not structured_ok:
+        result["message"] = "AI 返回结构化 JSON 不完整，请重新生成"
     settings.ai_analysis_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     if (compact_payload.get("oneTimeContext") or {}).get("prompt"):
         mark_one_time_prompt_used(settings, "ai")
@@ -390,6 +758,85 @@ def _strip_markup(value: str) -> str:
     text = text.lstrip("-*•0123456789.、) ").strip()
     text = text.replace("**", "").replace("__", "").replace("###", "").replace("##", "").replace("#", "")
     return text.strip()
+
+
+def _sanitize_activity_advice(content: str) -> dict[str, Any]:
+    try:
+        raw = json.loads(_clean_json_text(content))
+    except Exception:
+        return {}
+    return _sanitize_activity_advice_value(raw)
+
+
+def _sanitize_activity_advice_value(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    risk = _strip_markup(raw.get("risk") or "")
+    if risk not in {"低", "中", "高"}:
+        risk = "中" if risk else ""
+    confidence = str(raw.get("dataConfidence") or "low").strip().lower()
+    if confidence not in {"low", "medium", "high"}:
+        confidence = "low"
+    notes: list[str] = []
+    seen: set[str] = set()
+    for item in raw.get("notes") or []:
+        text = _strip_markup(item)[:68]
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        notes.append(text)
+        if len(notes) >= 5:
+            break
+    metric_notes: dict[str, str] = {}
+    if isinstance(raw.get("metricNotes"), dict):
+        allowed = {"训练负荷", "配速稳定性", "心率漂移", "最快/最慢公里"}
+        for key, value in raw["metricNotes"].items():
+            clean_key = _strip_markup(key)
+            if clean_key not in allowed:
+                continue
+            clean_value = _strip_markup(value)[:44]
+            if clean_value:
+                metric_notes[clean_key] = clean_value
+    return {
+        "title": _strip_markup(raw.get("title") or "")[:28],
+        "focus": _strip_markup(raw.get("focus") or "")[:32],
+        "risk": risk,
+        "notes": notes,
+        "nextWorkout": _strip_markup(raw.get("nextWorkout") or "")[:80],
+        "metricNotes": metric_notes,
+        "dataConfidence": confidence,
+    }
+
+
+def _sanitize_activity_performance_advice(items: Any) -> dict[str, dict[str, Any]]:
+    output: dict[str, dict[str, Any]] = {}
+    if isinstance(items, dict):
+        iterable = [{**value, "activityId": key} for key, value in items.items() if isinstance(value, dict)]
+    else:
+        iterable = items
+    if not isinstance(iterable, list):
+        return output
+    for item in iterable[:8]:
+        if not isinstance(item, dict):
+            continue
+        activity_id = _sanitize_activity_id(item.get("activityId") or item.get("id") or "")[:80]
+        if not activity_id or activity_id in output:
+            continue
+        advice = _sanitize_activity_advice_value(item)
+        if not advice.get("notes"):
+            continue
+        output[activity_id] = {
+            "ok": True,
+            "source": "daily_ai_json",
+            "activityId": activity_id,
+            **advice,
+        }
+    return output
+
+
+def _sanitize_activity_id(value: Any) -> str:
+    text = str(value or "").strip()
+    return "".join(ch for ch in text if ch.isalnum() or ch in {"-", "_", ":"})
 
 
 def _sanitize_cards(cards: Any) -> list[dict[str, Any]]:
@@ -708,4 +1155,18 @@ def _content_heart_rate_thresholds(content: str, existing: Any = None) -> dict[s
         data = None
     if isinstance(data, dict):
         return _sanitize_heart_rate_thresholds(data.get("heartRateThresholds"))
+    return {}
+
+
+def _content_activity_performance_advice(content: str, existing: Any = None) -> dict[str, dict[str, Any]]:
+    advice = _sanitize_activity_performance_advice(existing)
+    if advice:
+        return advice
+    text = _clean_json_text(content)
+    try:
+        data = json.loads(text)
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        return _sanitize_activity_performance_advice(data.get("activityPerformanceAdvice"))
     return {}

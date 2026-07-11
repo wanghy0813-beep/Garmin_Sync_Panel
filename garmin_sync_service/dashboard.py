@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 import re
@@ -18,6 +19,24 @@ from .config import Settings
 from .fit_fallback import parse_fit_laps, parse_fit_record_rows
 from .mail_status import load_mail_status
 from .system_status import system_status_payload
+
+
+_ROUTE_CACHE_VERSION = "route-v5"
+_ROUTE_RENDER_VERSION = "route-render-v2"
+_HALF_MARATHON_KM = 21.0975
+_MARATHON_KM = 42.195
+_RACE_DISTANCE_TOLERANCE_KM = 1.5
+_ROUTE_SPEED_STOPS = [
+    (60, 126, 181),
+    (78, 161, 111),
+    (232, 169, 66),
+    (204, 86, 72),
+]
+_ROUTE_QUALITY = {
+    "archive": {"limit": 360, "raceLimit": 1200, "width": 320, "height": 190, "pad": 18},
+    "detail": {"limit": 900, "raceLimit": 1200, "width": 640, "height": 380, "pad": 36},
+    "zoom": {"limit": 1800, "raceLimit": 1800, "width": 1440, "height": 860, "pad": 56},
+}
 
 
 def _connect(db_path: Path) -> sqlite3.Connection | None:
@@ -92,6 +111,279 @@ def _record_distance_m(row: dict[str, Any]) -> float:
     return _record_number(row, "distance_m") or _record_number(row, "distance_km") * 1000.0
 
 
+_SEMICIRCLE_TO_DEGREES = 180.0 / 2147483648.0
+
+
+def _normalize_route_coordinate(value: Any, axis: str) -> tuple[float | None, str]:
+    try:
+        raw = float(value)
+    except (TypeError, ValueError):
+        return None, "missing"
+    if not math.isfinite(raw) or raw == 0:
+        return None, "invalid"
+    limit = 90.0 if axis == "lat" else 180.0
+    if abs(raw) <= limit:
+        return raw, "degrees"
+    converted = raw * _SEMICIRCLE_TO_DEGREES
+    if math.isfinite(converted) and abs(converted) <= limit:
+        return converted, "semicircles"
+    return None, "invalid"
+
+
+def _haversine_m(a: dict[str, Any], b: dict[str, Any]) -> float:
+    lat1 = math.radians(float(a["lat"]))
+    lat2 = math.radians(float(b["lat"]))
+    dlat = lat2 - lat1
+    dlon = math.radians(float(b["lon"]) - float(a["lon"]))
+    h = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 6371000.0 * 2 * math.atan2(math.sqrt(h), math.sqrt(max(0.0, 1.0 - h)))
+
+
+def _route_speed_limit_mps(activity: dict[str, Any]) -> float:
+    sport_type = str(activity.get("sport_type") or "").lower()
+    if "cycling" in sport_type or "bike" in sport_type:
+        return 35.0
+    if "walking" in sport_type or "hiking" in sport_type:
+        return 8.0
+    if "running" in sport_type or "run" in sport_type:
+        return 12.0
+    return 20.0
+
+
+def _route_bounds(points: list[dict[str, Any]]) -> dict[str, float] | None:
+    if not points:
+        return None
+    lats = [float(point["lat"]) for point in points]
+    lons = [float(point["lon"]) for point in points]
+    return {
+        "minLat": min(lats),
+        "maxLat": max(lats),
+        "minLon": min(lons),
+        "maxLon": max(lons),
+    }
+
+
+def _route_bbox_diagonal_m(bounds: dict[str, float] | None) -> float:
+    if not bounds:
+        return 0.0
+    return _haversine_m(
+        {"lat": bounds["minLat"], "lon": bounds["minLon"]},
+        {"lat": bounds["maxLat"], "lon": bounds["maxLon"]},
+    )
+
+
+def _project_route_points(points: list[dict[str, Any]]) -> list[tuple[float, float]]:
+    if not points:
+        return []
+    mean_lat = math.radians(sum(float(point["lat"]) for point in points) / len(points))
+    origin_lat = float(points[0]["lat"])
+    origin_lon = float(points[0]["lon"])
+    meters_per_lat = 111320.0
+    meters_per_lon = max(1.0, 111320.0 * math.cos(mean_lat))
+    return [
+        ((float(point["lon"]) - origin_lon) * meters_per_lon, (float(point["lat"]) - origin_lat) * meters_per_lat)
+        for point in points
+    ]
+
+
+def _perpendicular_distance_m(point: tuple[float, float], start: tuple[float, float], end: tuple[float, float]) -> float:
+    x, y = point
+    x1, y1 = start
+    x2, y2 = end
+    dx = x2 - x1
+    dy = y2 - y1
+    if dx == 0 and dy == 0:
+        return math.hypot(x - x1, y - y1)
+    return abs(dy * x - dx * y + x2 * y1 - y2 * x1) / math.hypot(dx, dy)
+
+
+def _rdp_indexes(projected: list[tuple[float, float]], epsilon_m: float) -> set[int]:
+    if len(projected) <= 2:
+        return set(range(len(projected)))
+    keep = {0, len(projected) - 1}
+    stack = [(0, len(projected) - 1)]
+    while stack:
+        start, end = stack.pop()
+        if end - start <= 1:
+            continue
+        start_point = projected[start]
+        end_point = projected[end]
+        max_distance = -1.0
+        max_index = start
+        for index in range(start + 1, end):
+            distance = _perpendicular_distance_m(projected[index], start_point, end_point)
+            if distance > max_distance:
+                max_distance = distance
+                max_index = index
+        if max_distance > epsilon_m:
+            keep.add(max_index)
+            stack.append((start, max_index))
+            stack.append((max_index, end))
+    return keep
+
+
+def _distance_thin_route(points: list[dict[str, Any]], target_limit: int) -> list[dict[str, Any]]:
+    if len(points) <= target_limit:
+        return points
+    path_m = sum(_haversine_m(a, b) for a, b in zip(points, points[1:]))
+    interval_m = max(8.0, path_m / max(1, target_limit - 1))
+    output = [points[0]]
+    last = points[0]
+    for point in points[1:-1]:
+        if _haversine_m(last, point) >= interval_m:
+            output.append(point)
+            last = point
+    if output[-1] != points[-1]:
+        output.append(points[-1])
+    return output
+
+
+def _rdp_simplify_route(points: list[dict[str, Any]], target_limit: int) -> list[dict[str, Any]]:
+    if len(points) <= target_limit:
+        return points
+    projected = _project_route_points(points)
+    epsilon_m = 3.0
+    keep = _rdp_indexes(projected, epsilon_m)
+    while len(keep) > target_limit and epsilon_m < 250.0:
+        epsilon_m *= 1.5
+        keep = _rdp_indexes(projected, epsilon_m)
+    simplified = [points[index] for index in sorted(keep)]
+    if len(simplified) > target_limit:
+        simplified = _distance_thin_route(simplified, target_limit)
+    return simplified
+
+
+def _route_display_limit(points: list[dict[str, Any]], requested_limit: int, bounds: dict[str, float] | None) -> tuple[int, bool, bool]:
+    total_distance_m = max((_to_float(point.get("distance_m")) for point in points), default=0.0)
+    diagonal_m = _route_bbox_diagonal_m(bounds)
+    small_loop = total_distance_m >= 3000 and 0 < diagonal_m <= 1200
+    high_precision = requested_limit >= 1000
+    if high_precision:
+        interval_m = 10.0 if small_loop else 12.0
+        max_points = 5000 if not small_loop else 4200
+        return max(requested_limit, min(max_points, int(math.ceil(total_distance_m / interval_m)))), small_loop, True
+    if small_loop:
+        interval_m = 35.0
+        max_points = 900
+        return max(requested_limit, min(max_points, int(math.ceil(total_distance_m / interval_m)))), True, False
+    return requested_limit, False, False
+
+
+def _processed_route_points(records: list[dict[str, Any]], activity: dict[str, Any], limit: int) -> dict[str, Any]:
+    raw_points: list[dict[str, Any]] = []
+    coordinate_sources: set[str] = set()
+    invalid_points = 0
+    for index, row in enumerate(records):
+        lat, lat_source = _normalize_route_coordinate(row.get("latitude"), "lat")
+        lon, lon_source = _normalize_route_coordinate(row.get("longitude"), "lon")
+        if lat is None or lon is None:
+            invalid_points += 1
+            continue
+        coordinate_sources.update(source for source in [lat_source, lon_source] if source not in {"missing", "invalid"})
+        raw_points.append({
+            "lat": lat,
+            "lon": lon,
+            "elapsed_s": _record_number(row, "elapsed_s"),
+            "distance_m": _record_distance_m(row),
+            "speed_mps": _record_number(row, "speed_mps"),
+            "index": index,
+        })
+    if len(raw_points) > 1:
+        elapsed_values = [point["elapsed_s"] for point in raw_points if point["elapsed_s"] > 0]
+        distance_values = [point["distance_m"] for point in raw_points if point["distance_m"] > 0]
+        elapsed_regressed = any(b < a for a, b in zip(elapsed_values, elapsed_values[1:]))
+        distance_regressed = any(b < a for a, b in zip(distance_values, distance_values[1:]))
+        if elapsed_regressed:
+            raw_points.sort(key=lambda point: (point["elapsed_s"] or float("inf"), point["index"]))
+        elif distance_regressed and len(distance_values) >= max(2, len(raw_points) // 2):
+            raw_points.sort(key=lambda point: (point["distance_m"] or float("inf"), point["index"]))
+    cleaned: list[dict[str, Any]] = []
+    dropped_outliers = 0
+    max_speed = _route_speed_limit_mps(activity)
+    for point in raw_points:
+        if cleaned:
+            previous = cleaned[-1]
+            jump_m = _haversine_m(previous, point)
+            elapsed_delta = point["elapsed_s"] - previous["elapsed_s"] if point["elapsed_s"] and previous["elapsed_s"] else 0.0
+            distance_delta = point["distance_m"] - previous["distance_m"] if point["distance_m"] and previous["distance_m"] else 0.0
+            if distance_delta < -30:
+                dropped_outliers += 1
+                continue
+            if elapsed_delta > 0 and jump_m > 80 and (jump_m / elapsed_delta) > max_speed:
+                dropped_outliers += 1
+                continue
+            if jump_m > 900 and (distance_delta <= 0 or distance_delta < jump_m * 0.35):
+                dropped_outliers += 1
+                continue
+            if elapsed_delta <= 0 and distance_delta <= 0 and jump_m > 1500:
+                dropped_outliers += 1
+                continue
+        cleaned.append(point)
+    bounds = _route_bounds(cleaned)
+    display_limit, small_loop, high_precision = _route_display_limit(cleaned, limit, bounds)
+    simplified = _distance_thin_route(cleaned, display_limit) if small_loop or high_precision else _rdp_simplify_route(cleaned, display_limit)
+    output_points = []
+    previous_point: dict[str, Any] | None = None
+    for point in simplified:
+        speed_mps = _to_float(point.get("speed_mps"))
+        if not speed_mps and previous_point:
+            elapsed_delta = _to_float(point.get("elapsed_s")) - _to_float(previous_point.get("elapsed_s"))
+            distance_delta = _to_float(point.get("distance_m")) - _to_float(previous_point.get("distance_m"))
+            if elapsed_delta > 0 and distance_delta > 0:
+                speed_mps = distance_delta / elapsed_delta
+        payload = {"lat": round(point["lat"], 6), "lon": round(point["lon"], 6)}
+        if speed_mps > 0:
+            payload["speedMps"] = round(speed_mps, 3)
+        output_points.append(payload)
+        previous_point = point
+    return {
+        "available": len(output_points) >= 2,
+        "points": output_points,
+        "bounds": _route_bounds(output_points),
+        "rawPoints": len(records),
+        "validPoints": len(cleaned),
+        "invalidPoints": invalid_points,
+        "droppedOutliers": dropped_outliers,
+        "simplifiedPoints": len(output_points),
+        "requestedLimit": limit,
+        "displayLimit": display_limit,
+        "smallLoopRoute": small_loop,
+        "highPrecisionRoute": high_precision,
+        "coordinateSource": "+".join(sorted(coordinate_sources)) or "unknown",
+    }
+
+
+def _route_cache_path(settings: Settings, activity: dict[str, Any], fit_file: Path, limit: int) -> Path:
+    try:
+        stat = fit_file.stat()
+        fingerprint = f"{fit_file.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{limit}:{_ROUTE_CACHE_VERSION}"
+    except OSError:
+        fingerprint = f"{fit_file}:{limit}:{_ROUTE_CACHE_VERSION}"
+    digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:20]
+    safe_id = _safe_file_part(str(activity.get("activity_id") or fit_file.stem or "activity"))
+    return settings.runtime_dir / "route-cache" / f"{safe_id}-{digest}.json"
+
+
+def _read_route_cache(path: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if payload.get("cacheVersion") != _ROUTE_CACHE_VERSION:
+        return None
+    route = payload.get("route")
+    return route if isinstance(route, dict) else None
+
+
+def _write_route_cache(path: Path, route: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"cacheVersion": _ROUTE_CACHE_VERSION, "route": route}, ensure_ascii=False), encoding="utf-8")
+        path.chmod(0o600)
+    except Exception:
+        return
+
+
 def _weighted_average(values: list[tuple[float, float]]) -> float | None:
     usable = [(value, weight if weight > 0 else 1.0) for value, weight in values if value > 0]
     total = sum(weight for _, weight in usable)
@@ -153,9 +445,15 @@ def _split_bucket_payload(bucket: dict[str, Any], total_distance_m: float, split
     duration_s = float(bucket["durationS"])
     pace = duration_s / (distance_m / 1000.0) if distance_m > 0 and duration_s > 0 else None
     cumulative_m = min(total_distance_m, bucket["index"] * split_m)
+    if label_prefix.upper() == "KM":
+        label = f"{bucket['index']} KM"
+    elif label_prefix == "圈":
+        label = f"第 {bucket['index']} 圈"
+    else:
+        label = f"{label_prefix}{bucket['index']}"
     return {
         "index": bucket["index"],
-        "label": f"{label_prefix}{bucket['index']}",
+        "label": label,
         "distanceM": round(distance_m, 1),
         "distanceKm": round(distance_m / 1000.0, 3),
         "durationS": round(duration_s, 1),
@@ -238,8 +536,543 @@ def _record_visual_payload(settings: Settings, activity: dict[str, Any]) -> dict
             "partialLapM": round(total_distance_m % 400, 1) if total_distance_m else 0,
         },
         "trackSplits": _record_splits(records, 400.0, "圈"),
-        "kmSplits": _record_splits(records, 1000.0, "km"),
+        "kmSplits": _record_splits(records, 1000.0, "KM"),
         "cumulativeSeries": _cumulative_series(records),
+    }
+
+
+def _route_points(settings: Settings, activity: dict[str, Any], limit: int = 120) -> dict[str, Any]:
+    fit_file = _activity_fit_file(settings, activity)
+    if not fit_file:
+        return {"available": False, "points": [], "bounds": None, "records": {"available": False, "reason": "FIT file not found"}, "cache": {"hit": False}}
+    cache_path = _route_cache_path(settings, activity, fit_file, limit)
+    cached = _read_route_cache(cache_path)
+    if cached:
+        cache = dict(cached.get("cache") or {})
+        return {**cached, "cache": {**cache, "hit": True, "path": cache_path.name}}
+    records, meta = parse_fit_record_rows(fit_file)
+    route = _processed_route_points(records, activity, limit)
+    payload = {**route, "records": meta, "cache": {"hit": False, "path": cache_path.name}}
+    _write_route_cache(cache_path, payload)
+    return payload
+
+
+def _route_quality_config(quality: str) -> dict[str, int]:
+    return _ROUTE_QUALITY.get(quality, _ROUTE_QUALITY["detail"])
+
+
+def _route_limit_for_quality(activity: dict[str, Any], quality: str) -> int:
+    config = _route_quality_config(quality)
+    profile = activity.get("profile") or _race_profile(activity)
+    return int(config["raceLimit"] if profile.get("isRace") else config["limit"])
+
+
+def _route_color(ratio: float) -> str:
+    ratio = max(0.0, min(1.0, ratio))
+    scaled = ratio * (len(_ROUTE_SPEED_STOPS) - 1)
+    index = min(len(_ROUTE_SPEED_STOPS) - 2, int(math.floor(scaled)))
+    t = scaled - index
+    a = _ROUTE_SPEED_STOPS[index]
+    b = _ROUTE_SPEED_STOPS[index + 1]
+    mixed = tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+    return f"rgb({mixed[0]},{mixed[1]},{mixed[2]})"
+
+
+def _route_speed_bucket(speed_mps: float, min_speed: float, max_speed: float, bucket_count: int = 6) -> tuple[int, str]:
+    if max_speed <= min_speed or speed_mps <= 0:
+        bucket = bucket_count // 2
+    else:
+        ratio = (speed_mps - min_speed) / (max_speed - min_speed)
+        bucket = max(0, min(bucket_count - 1, int(round(ratio * (bucket_count - 1)))))
+    ratio = bucket / max(1, bucket_count - 1)
+    return bucket, _route_color(ratio)
+
+
+def _project_route_for_render(points: list[dict[str, Any]], width: int, height: int, pad: int) -> list[dict[str, float]]:
+    usable = [
+        {"lat": _to_float(point.get("lat")), "lon": _to_float(point.get("lon")), "speedMps": _to_float(point.get("speedMps"))}
+        for point in points
+    ]
+    usable = [point for point in usable if point["lat"] and point["lon"]]
+    if len(usable) < 2:
+        return []
+    mean_lat = sum(point["lat"] for point in usable) / len(usable)
+    origin = usable[0]
+    meters_per_lon = max(1.0, 111320.0 * math.cos(math.radians(mean_lat)))
+    meters = [
+        {
+            "x": (point["lon"] - origin["lon"]) * meters_per_lon,
+            "y": (point["lat"] - origin["lat"]) * 111320.0,
+            "speedMps": point["speedMps"],
+        }
+        for point in usable
+    ]
+    xs = [point["x"] for point in meters]
+    ys = [point["y"] for point in meters]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span_x = max(1.0, max_x - min_x)
+    span_y = max(1.0, max_y - min_y)
+    scale = min((width - pad * 2) / span_x, (height - pad * 2) / span_y)
+    draw_w = span_x * scale
+    draw_h = span_y * scale
+    offset_x = (width - draw_w) / 2
+    offset_y = (height + draw_h) / 2
+    return [
+        {
+            "x": round(offset_x + (point["x"] - min_x) * scale, 2),
+            "y": round(offset_y - (point["y"] - min_y) * scale, 2),
+            "speedMps": round(point["speedMps"], 3) if point["speedMps"] else 0.0,
+        }
+        for point in meters
+    ]
+
+
+def _svg_number(value: float) -> str:
+    text = f"{value:.1f}"
+    return text[:-2] if text.endswith(".0") else text
+
+
+def _svg_smooth_path(points: list[dict[str, float]]) -> str:
+    if len(points) < 2:
+        return ""
+    if len(points) < 3:
+        return "".join(("M" if index == 0 else "L") + _svg_number(point["x"]) + " " + _svg_number(point["y"]) for index, point in enumerate(points))
+    path = "M" + _svg_number(points[0]["x"]) + " " + _svg_number(points[0]["y"])
+    for index in range(1, len(points) - 1):
+        current = points[index]
+        following = points[index + 1]
+        end_x = (current["x"] + following["x"]) / 2
+        end_y = (current["y"] + following["y"]) / 2
+        path += "Q" + _svg_number(current["x"]) + " " + _svg_number(current["y"]) + " " + _svg_number(end_x) + " " + _svg_number(end_y)
+    last = points[-1]
+    return path + "L" + _svg_number(last["x"]) + " " + _svg_number(last["y"])
+
+
+def _route_svg_speed_paths(points: list[dict[str, float]]) -> tuple[list[dict[str, str]], dict[str, float | bool]]:
+    speeds = [point["speedMps"] for point in points if point.get("speedMps", 0) > 0]
+    min_speed = min(speeds) if speeds else 0.0
+    max_speed = max(speeds) if speeds else 0.0
+    grouped: dict[int, dict[str, Any]] = {}
+    if len(points) < 3:
+        segments = []
+        for index, point in enumerate(points[1:], start=1):
+            previous = points[index - 1]
+            speed = point.get("speedMps") or previous.get("speedMps") or 0.0
+            bucket, color = _route_speed_bucket(speed, min_speed, max_speed)
+            segments.append((bucket, color, "M" + _svg_number(previous["x"]) + " " + _svg_number(previous["y"]) + "L" + _svg_number(point["x"]) + " " + _svg_number(point["y"])))
+    else:
+        segments = []
+        for index in range(1, len(points) - 1):
+            previous = points[index - 1]
+            point = points[index]
+            following = points[index + 1]
+            start_x = (previous["x"] + point["x"]) / 2
+            start_y = (previous["y"] + point["y"]) / 2
+            end_x = (point["x"] + following["x"]) / 2
+            end_y = (point["y"] + following["y"]) / 2
+            bucket, color = _route_speed_bucket(point.get("speedMps") or 0.0, min_speed, max_speed)
+            path = (
+                "M" + _svg_number(start_x) + " " + _svg_number(start_y)
+                + "Q" + _svg_number(point["x"]) + " " + _svg_number(point["y"]) + " " + _svg_number(end_x) + " " + _svg_number(end_y)
+            )
+            segments.append((bucket, color, path))
+    for bucket, color, path in segments:
+        if bucket not in grouped:
+            grouped[bucket] = {"color": color, "path": []}
+        grouped[bucket]["path"].append(path)
+    return [
+        {"color": item["color"], "path": "".join(item["path"])}
+        for _, item in sorted(grouped.items())
+        if item["path"]
+    ], {"available": bool(speeds), "minMps": round(min_speed, 3), "maxMps": round(max_speed, 3)}
+
+
+def _route_grid_path(width: int, height: int) -> str:
+    x_lines = [40, 100, 160, 220, 280] if width <= 360 else [90, 180, 270, 360, 450, 540, 630]
+    parts = [f"M{x} 0V{height}" for x in x_lines if x < width]
+    parts.extend([f"M0 {_svg_number(height * ratio)}H{width}" for ratio in (0.25, 0.5, 0.75)])
+    return "".join(parts)
+
+
+def _route_render_cache_path(settings: Settings, activity: dict[str, Any], fit_file: Path, quality: str, width: int, height: int, limit: int) -> Path:
+    try:
+        stat = fit_file.stat()
+        fingerprint = f"{fit_file.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{quality}:{width}x{height}:{limit}:{_ROUTE_RENDER_VERSION}:{_ROUTE_CACHE_VERSION}"
+    except OSError:
+        fingerprint = f"{fit_file}:{quality}:{width}x{height}:{limit}:{_ROUTE_RENDER_VERSION}:{_ROUTE_CACHE_VERSION}"
+    digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:20]
+    safe_id = _safe_file_part(str(activity.get("activity_id") or fit_file.stem or "activity"))
+    return settings.runtime_dir / "route-cache" / f"{safe_id}-{quality}-{width}x{height}-{digest}.render.json"
+
+
+def _read_json_cache(path: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) and payload.get("renderVersion") == _ROUTE_RENDER_VERSION else None
+
+
+def _write_json_cache(path: Path, payload: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        path.chmod(0o600)
+    except Exception:
+        return
+
+
+def _route_render_payload(settings: Settings, activity: dict[str, Any], route: dict[str, Any], quality: str) -> dict[str, Any] | None:
+    points = route.get("points") or []
+    if not route.get("available") or len(points) < 2:
+        return None
+    config = _route_quality_config(quality)
+    width = int(config["width"])
+    height = int(config["height"])
+    pad = int(config["pad"])
+    limit = int(route.get("requestedLimit") or _route_limit_for_quality(activity, quality))
+    fit_file = _activity_fit_file(settings, activity)
+    cache_path = _route_render_cache_path(settings, activity, fit_file, quality, width, height, limit) if fit_file else None
+    if cache_path:
+        cached = _read_json_cache(cache_path)
+        if cached and isinstance(cached.get("render"), dict):
+            render = cached["render"]
+            render["cache"] = {"hit": True, "path": cache_path.name}
+            return render
+    projected = _project_route_for_render(points, width, height, pad)
+    if len(projected) < 2:
+        return None
+    speed_paths, speed_range = _route_svg_speed_paths(projected)
+    render = {
+        "type": "svg",
+        "quality": quality,
+        "width": width,
+        "height": height,
+        "viewBox": f"0 0 {width} {height}",
+        "gridPath": _route_grid_path(width, height),
+        "shadowPath": _svg_smooth_path(projected),
+        "speedPaths": speed_paths,
+        "speedRange": speed_range,
+        "start": {"x": projected[0]["x"], "y": projected[0]["y"]},
+        "end": {"x": projected[-1]["x"], "y": projected[-1]["y"]},
+        "pointCount": len(points),
+        "cache": {"hit": False, "path": cache_path.name if cache_path else None},
+    }
+    if cache_path:
+        _write_json_cache(cache_path, {"renderVersion": _ROUTE_RENDER_VERSION, "render": render})
+    return render
+
+
+def _route_public_payload(route: dict[str, Any], *, include_points: bool = False) -> dict[str, Any]:
+    payload = {key: value for key, value in route.items() if include_points or key != "points"}
+    payload["pointCount"] = len(route.get("points") or [])
+    if not include_points:
+        payload.pop("records", None)
+    return payload
+
+
+def _activity_by_id(settings: Settings, activity_id: str) -> dict[str, Any] | None:
+    conn = _connect(settings.activity_db_path)
+    if not conn:
+        return None
+    try:
+        if not _table_exists(conn, "activities"):
+            return None
+        return _one(conn, "SELECT * FROM activities WHERE activity_id = ?", (activity_id,))
+    finally:
+        conn.close()
+
+
+def _activity_route_payload(settings: Settings, activity: dict[str, Any], quality: str = "detail") -> dict[str, Any]:
+    quality = quality if quality in _ROUTE_QUALITY else "detail"
+    limit = _route_limit_for_quality(activity, quality)
+    route = _route_points(settings, activity, limit=limit)
+    render = _route_render_payload(settings, activity, route, quality)
+    payload = _route_public_payload(route)
+    if render:
+        payload["render"] = render
+    return payload
+
+
+def activity_route_payload(settings: Settings, activity_id: str, quality: str = "zoom") -> dict[str, Any] | None:
+    activity = _activity_by_id(settings, activity_id)
+    if not activity:
+        return None
+    return _activity_route_payload(settings, activity, quality)
+
+
+def _route_thumbnail_cache_path(settings: Settings, activity: dict[str, Any], fit_file: Path, quality: str, width: int, height: int, limit: int) -> Path:
+    try:
+        stat = fit_file.stat()
+        fingerprint = f"{fit_file.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{quality}:{width}x{height}:{limit}:png:{_ROUTE_RENDER_VERSION}:{_ROUTE_CACHE_VERSION}"
+    except OSError:
+        fingerprint = f"{fit_file}:{quality}:{width}x{height}:{limit}:png:{_ROUTE_RENDER_VERSION}:{_ROUTE_CACHE_VERSION}"
+    digest = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:20]
+    safe_id = _safe_file_part(str(activity.get("activity_id") or fit_file.stem or "activity"))
+    return settings.runtime_dir / "route-cache" / f"{safe_id}-{quality}-{width}x{height}-{digest}.png"
+
+
+def _draw_route_thumbnail(path: Path, route: dict[str, Any], width: int, height: int, pad: int) -> bool:
+    points = route.get("points") or []
+    projected = _project_route_for_render(points, width, height, pad)
+    if len(projected) < 2:
+        return False
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return False
+    scale = 4
+    image = Image.new("RGB", (width * scale, height * scale), "#fbf6ec")
+    draw = ImageDraw.Draw(image)
+    radius = 18 * scale
+    draw.rounded_rectangle((0, 0, width * scale - 1, height * scale - 1), radius=radius, fill="#fbf6ec")
+    grid = "#eadfc9"
+    for x in ([40, 100, 160, 220, 280] if width <= 360 else [90, 180, 270, 360, 450, 540, 630]):
+        if x < width:
+            draw.line((x * scale, 0, x * scale, height * scale), fill=grid, width=1 * scale)
+    for ratio in (0.25, 0.5, 0.75):
+        y = height * ratio * scale
+        draw.line((0, y, width * scale, y), fill=grid, width=1 * scale)
+    xy = [(point["x"] * scale, point["y"] * scale) for point in projected]
+    draw.line(xy, fill="#d8d0c3", width=6 * scale, joint="curve")
+    speeds = [point["speedMps"] for point in projected if point.get("speedMps", 0) > 0]
+    min_speed = min(speeds) if speeds else 0.0
+    max_speed = max(speeds) if speeds else 0.0
+    for previous, point in zip(projected, projected[1:]):
+        speed = point.get("speedMps") or previous.get("speedMps") or 0.0
+        _, color = _route_speed_bucket(speed, min_speed, max_speed)
+        draw.line((previous["x"] * scale, previous["y"] * scale, point["x"] * scale, point["y"] * scale), fill=color, width=3 * scale)
+    start = projected[0]
+    end = projected[-1]
+    for point, fill, r in [(start, "#5b7f96", 4), (end, "#b87934", 5)]:
+        x, y = point["x"] * scale, point["y"] * scale
+        draw.ellipse((x - r * scale, y - r * scale, x + r * scale, y + r * scale), fill=fill, outline="#ffffff", width=max(1, scale))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path, format="PNG", optimize=True)
+    path.chmod(0o600)
+    return True
+
+
+def activity_route_thumbnail_file(settings: Settings, activity_id: str, quality: str = "archive") -> Path | None:
+    activity = _activity_by_id(settings, activity_id)
+    if not activity:
+        return None
+    quality = quality if quality in _ROUTE_QUALITY else "archive"
+    config = _route_quality_config(quality)
+    width = int(config["width"])
+    height = int(config["height"])
+    pad = int(config["pad"])
+    limit = _route_limit_for_quality(activity, quality)
+    fit_file = _activity_fit_file(settings, activity)
+    if not fit_file:
+        return None
+    path = _route_thumbnail_cache_path(settings, activity, fit_file, quality, width, height, limit)
+    if path.exists():
+        return path
+    route = _route_points(settings, activity, limit=limit)
+    if not route.get("available"):
+        return None
+    return path if _draw_route_thumbnail(path, route, width, height, pad) else None
+
+
+def _route_thumbnail_url(activity: dict[str, Any], quality: str = "archive") -> str | None:
+    activity_id = str(activity.get("activity_id") or "")
+    if not activity_id:
+        return None
+    return f"/api/activities/{activity_id}/route-thumbnail.png?quality={quality}&v={_ROUTE_RENDER_VERSION}"
+
+
+def _race_profile(activity: dict[str, Any]) -> dict[str, Any]:
+    name = str(activity.get("name") or "")
+    lower = name.lower()
+    derived = activity.get("derived") or _activity_derived(activity)
+    distance = float(derived.get("distanceKm") or 0)
+    race_terms = ["比赛", "赛事", "竞赛", "race", "marathon", "马拉松", "越野赛", "trail race"]
+    training_terms = ["备赛", "训练", "LSD", "lsd", "长距离跑", "基础训练"]
+    is_race = any(term in lower or term in name for term in race_terms) and not any(term in name or term in lower for term in training_terms)
+    is_half_distance = _HALF_MARATHON_KM <= distance <= (_HALF_MARATHON_KM + _RACE_DISTANCE_TOLERANCE_KM)
+    is_full_distance = _MARATHON_KM <= distance <= (_MARATHON_KM + _RACE_DISTANCE_TOLERANCE_KM)
+    category = "training"
+    label = "训练"
+    if is_half_distance:
+        category = "half-marathon"
+        label = "半程马拉松"
+        is_race = True
+    if is_full_distance:
+        category = "marathon"
+        label = "马拉松"
+        is_race = True
+    if is_race and category == "training":
+        category = "race"
+        label = "比赛"
+    if not is_race and distance >= 15:
+        category = "long-run"
+        label = "长距离训练"
+    return {
+        "category": category,
+        "label": label,
+        "isRace": is_race,
+        "isHalfMarathonDistance": is_half_distance,
+        "isMarathonDistance": is_full_distance,
+        "isRecordCandidate": is_race or distance >= 15,
+    }
+
+
+def _metric_values(rows: list[dict[str, Any]], key: str) -> list[float]:
+    values = []
+    for row in rows:
+        value = _to_float(row.get(key))
+        if value:
+            values.append(value)
+    return values
+
+
+def _mean_values(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def _stddev(values: list[float]) -> float:
+    if len(values) < 2:
+        return 0.0
+    mean = _mean_values(values)
+    return math.sqrt(sum((value - mean) ** 2 for value in values) / len(values))
+
+
+def _pace_cv_pct(rows: list[dict[str, Any]]) -> float:
+    paces = _metric_values(rows, "paceSecPerKm")
+    mean = _mean_values(paces)
+    return round((_stddev(paces) / mean) * 100.0, 2) if mean else 0.0
+
+
+def _half_avg(rows: list[dict[str, Any]], key: str, start: int, end: int) -> float:
+    scoped = rows[start:end]
+    return _mean_values(_metric_values(scoped, key))
+
+
+def _hr_decoupling_pct(rows: list[dict[str, Any]]) -> float | None:
+    usable = [row for row in rows if _to_float(row.get("paceSecPerKm")) and _to_float(row.get("avgHr"))]
+    if len(usable) < 4:
+        return None
+    mid = len(usable) // 2
+    first_pace = _half_avg(usable, "paceSecPerKm", 0, mid)
+    second_pace = _half_avg(usable, "paceSecPerKm", mid, len(usable))
+    first_hr = _half_avg(usable, "avgHr", 0, mid)
+    second_hr = _half_avg(usable, "avgHr", mid, len(usable))
+    if not all([first_pace, second_pace, first_hr, second_hr]):
+        return None
+    first_speed = 1000.0 / first_pace
+    second_speed = 1000.0 / second_pace
+    if not first_speed or not second_speed:
+        return None
+    first_ratio = first_hr / first_speed
+    second_ratio = second_hr / second_speed
+    return round(((second_ratio / first_ratio) - 1.0) * 100.0, 1) if first_ratio else None
+
+
+def _intensity_distribution(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    zones = [
+        ("recovery", "恢复", 0, 145),
+        ("aerobic", "有氧", 145, 155),
+        ("tempo", "节奏", 155, 165),
+        ("threshold", "阈值", 165, 175),
+        ("high", "高强度", 175, 999),
+    ]
+    total_duration = sum(_to_float(row.get("durationS")) for row in rows)
+    output = []
+    for key, label, low, high in zones:
+        seconds = sum(
+            _to_float(row.get("durationS"))
+            for row in rows
+            if low <= _to_float(row.get("avgHr")) < high
+        )
+        output.append({
+            "key": key,
+            "label": label,
+            "durationS": round(seconds, 1),
+            "percent": round((seconds / total_duration) * 100.0, 1) if total_duration else 0.0,
+        })
+    return output
+
+
+def _performance_analysis_payload(activity: dict[str, Any], visuals: dict[str, Any], laps: list[dict[str, Any]]) -> dict[str, Any]:
+    km_splits = visuals.get("kmSplits") or []
+    track_splits = visuals.get("trackSplits") or []
+    derived = _activity_derived(activity, laps)
+    split_rows = km_splits if len(km_splits) >= 2 else [
+        {**lap, **(lap.get("derived") or {})}
+        for lap in laps
+    ]
+    pace_cv = _pace_cv_pct(split_rows)
+    paces = _metric_values(split_rows, "paceSecPerKm")
+    fastest = min(paces) if paces else 0.0
+    slowest = max(paces) if paces else 0.0
+    drift = _hr_decoupling_pct(split_rows)
+    first_half_pace = _half_avg(split_rows, "paceSecPerKm", 0, max(1, len(split_rows) // 2)) if split_rows else 0.0
+    second_half_pace = _half_avg(split_rows, "paceSecPerKm", len(split_rows) // 2, len(split_rows)) if split_rows else 0.0
+    avg_hr = _to_float(activity.get("avg_hr") or activity.get("avgHr"))
+    duration_min = _to_float(derived.get("durationMin"))
+    training_load = round(duration_min * avg_hr / 100.0, 1) if duration_min and avg_hr else 0.0
+    stability_score = max(0.0, min(100.0, 100.0 - pace_cv * 5.0)) if pace_cv else 0.0
+    intensity = "恢复"
+    if avg_hr >= 175:
+        intensity = "高强度"
+    elif avg_hr >= 165:
+        intensity = "阈值"
+    elif avg_hr >= 155:
+        intensity = "节奏"
+    elif avg_hr >= 145:
+        intensity = "有氧"
+    elif avg_hr:
+        intensity = "低强度"
+    notes = []
+    if pace_cv:
+        notes.append("配速稳定性良好" if pace_cv <= 4 else "配速波动偏大，建议关注分段节奏")
+    if drift is not None:
+        notes.append("心率漂移可控" if drift <= 5 else "后半程心率漂移偏高，可能存在耐力或补给压力")
+    if second_half_pace and first_half_pace:
+        notes.append("后半程加速完成" if second_half_pace < first_half_pace else "后半程配速下降，建议控制前半程强度")
+    if training_load:
+        notes.append("训练负荷偏高，注意恢复" if training_load >= 95 else "训练负荷处于可控区间")
+    chart_rows = []
+    for idx, row in enumerate(split_rows, start=1):
+        chart_rows.append({
+            "label": row.get("label") or f"{idx}",
+            "index": idx,
+            "distanceKm": round(_to_float(row.get("distanceKm") or _to_float(row.get("distanceM")) / 1000.0), 3),
+            "paceSecPerKm": round(_to_float(row.get("paceSecPerKm")), 1),
+            "avgHr": round(_to_float(row.get("avgHr") or row.get("avg_hr")), 1),
+            "avgCadence": round(_to_float(row.get("avgCadence") or row.get("avg_cadence")), 1),
+            "elevationGainM": round(_to_float(row.get("elevationGainM") or row.get("elevation_gain_m")), 1),
+        })
+    return {
+        "available": bool(split_rows),
+        "source": "fit_records" if km_splits or track_splits else "device_laps",
+        "summary": {
+            "intensity": intensity,
+            "trainingLoad": training_load,
+            "paceStabilityScore": round(stability_score, 1),
+            "paceCvPct": pace_cv,
+            "heartRateDriftPct": drift,
+            "negativeSplit": bool(second_half_pace and first_half_pace and second_half_pace < first_half_pace),
+            "splitCount": len(split_rows),
+            "trackLapCount": len(track_splits),
+        },
+        "metrics": [
+            {"label": "训练负荷", "value": training_load, "unit": "AU", "hint": "时长 × 平均心率估算"},
+            {"label": "配速稳定性", "value": round(stability_score, 1), "unit": "分", "hint": f"分段 CV {pace_cv}%"},
+            {"label": "心率漂移", "value": drift if drift is not None else "", "unit": "%", "hint": "后半程心率/速度变化"},
+            {"label": "最快/最慢公里", "value": round(slowest - fastest, 1) if fastest and slowest else "", "unit": "秒", "hint": "公里配速差"},
+        ],
+        "intensityDistribution": _intensity_distribution(split_rows),
+        "splitQuality": {
+            "firstHalfPaceSecPerKm": round(first_half_pace, 1) if first_half_pace else None,
+            "secondHalfPaceSecPerKm": round(second_half_pace, 1) if second_half_pace else None,
+            "fastestPaceSecPerKm": round(fastest, 1) if fastest else None,
+            "slowestPaceSecPerKm": round(slowest, 1) if slowest else None,
+        },
+        "chartRows": chart_rows[:80],
+        "notes": notes[:4],
     }
 
 
@@ -252,6 +1085,7 @@ def dashboard_payload(
     quarter: int | str | None = None,
     week_start: str | None = None,
     include_long_range: bool = False,
+    include_view_data: bool = True,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
@@ -264,8 +1098,8 @@ def dashboard_payload(
         "healthSummary": {},
         "weight": latest_weight_payload(settings),
         "aiAnalysis": latest_ai_analysis(settings),
-        "systemStatus": system_status_payload(settings),
-        "latestReport": latest_report(settings),
+        "systemStatus": system_status_payload(settings) if include_view_data else {},
+        "latestReport": latest_report(settings) if include_view_data else None,
         "mailStatus": load_mail_status(settings),
         "schedule": {"dailyRunTime": settings.daily_run_time},
         "periodOptions": {},
@@ -282,49 +1116,52 @@ def dashboard_payload(
         selected_range = _selected_range(conn, range_type, year, month, quarter, week_start, period_options)
         range_start = _parse_date(selected_range.get("startDate")) or datetime.now().date()
         range_end = _parse_date(selected_range.get("endDate")) or range_start
-        activities = _rows(
-            conn,
-            """
-            SELECT *
-            FROM activities
-            ORDER BY start_time DESC
-            LIMIT 20
-            """,
-        ) if _table_exists(conn, "activities") else []
-        payload["activities"] = [
-            {**activity, "derived": _activity_derived(activity)}
-            for activity in activities
-        ]
-        selected_activities = _activities_between(conn, range_start, range_end)
-        drilldowns = _drilldowns_for_range(conn, range_start, range_end, selected_range)
-        payload["activityStats"] = {
-            "total": (_one(conn, "SELECT COUNT(*) AS count FROM activities") or {}).get("count", 0)
-            if _table_exists(conn, "activities")
-            else 0,
-            "last7Days": _activity_window(conn, 7),
-            "last30Days": _activity_window(conn, 30),
-            "rangeSummaries": _activity_range_summaries(conn),
-            "rangeSeries": _activity_range_series(conn),
-            "bySport": _rows(
+        if include_view_data:
+            activities = _rows(
                 conn,
                 """
-                SELECT sport_type, COUNT(*) AS count, ROUND(SUM(distance_m) / 1000.0, 2) AS distance_km
+                SELECT *
                 FROM activities
-                GROUP BY sport_type
-                ORDER BY count DESC
+                ORDER BY start_time DESC
+                LIMIT 20
                 """,
-            ) if _table_exists(conn, "activities") else [],
-            "dailyDistance": _daily_distance(conn, 14),
-        }
+            ) if _table_exists(conn, "activities") else []
+            payload["activities"] = [
+                {**activity, "derived": _activity_derived(activity)}
+                for activity in activities
+            ]
+        selected_activities = _activities_between(conn, range_start, range_end) if include_view_data else []
+        drilldowns = _drilldowns_for_range(conn, range_start, range_end, selected_range) if include_view_data else {}
+        if include_view_data:
+            payload["activityStats"] = {
+                "total": (_one(conn, "SELECT COUNT(*) AS count FROM activities") or {}).get("count", 0)
+                if _table_exists(conn, "activities")
+                else 0,
+                "last7Days": _activity_window(conn, 7),
+                "last30Days": _activity_window(conn, 30),
+                "rangeSummaries": _activity_range_summaries(conn),
+                "rangeSeries": _activity_range_series(conn),
+                "bySport": _rows(
+                    conn,
+                    """
+                    SELECT sport_type, COUNT(*) AS count, ROUND(SUM(distance_m) / 1000.0, 2) AS distance_km
+                    FROM activities
+                    GROUP BY sport_type
+                    ORDER BY count DESC
+                    """,
+                ) if _table_exists(conn, "activities") else [],
+                "dailyDistance": _daily_distance(conn, 14),
+            }
         payload["health"] = latest_health_payload(conn)
         payload["healthSummary"] = health_summary_payload(conn, 14)
-        payload["healthSummaryRanges"] = {
-            "14": payload["healthSummary"],
-            "30": health_summary_payload(conn, 30),
-            "90": health_summary_payload(conn, 90),
-            "150": health_summary_payload(conn, 150),
-            "all": health_summary_payload(conn, None),
-        }
+        if include_view_data:
+            payload["healthSummaryRanges"] = {
+                "14": payload["healthSummary"],
+                "30": health_summary_payload(conn, 30),
+                "90": health_summary_payload(conn, 90),
+                "150": health_summary_payload(conn, 150),
+                "all": health_summary_payload(conn, None),
+            }
         payload["periodOptions"] = period_options
         payload["selectedRange"] = selected_range
         payload["activityRange"] = {
@@ -1364,6 +2201,135 @@ def _drilldowns_for_range(conn: sqlite3.Connection, start: date, end: date, sele
     return output
 
 
+def drilldown_payload(
+    settings: Settings,
+    key: str,
+    *,
+    range_type: str | None = None,
+    year: int | str | None = None,
+    month: int | str | None = None,
+    quarter: int | str | None = None,
+    week_start: str | None = None,
+) -> dict[str, Any] | None:
+    conn = _connect(settings.activity_db_path)
+    if not conn:
+        return None
+    try:
+        period_options = _period_options(conn)
+        selected_range = _selected_range(conn, range_type, year, month, quarter, week_start, period_options)
+        range_start = _parse_date(selected_range.get("startDate")) or datetime.now().date()
+        range_end = _parse_date(selected_range.get("endDate")) or range_start
+        return _drilldowns_for_range(conn, range_start, range_end, selected_range).get(key)
+    finally:
+        conn.close()
+
+
+def sport_profile_payload(settings: Settings, *, limit: int = 80) -> dict[str, Any]:
+    conn = _connect(settings.activity_db_path)
+    if not conn:
+        return {"generatedAt": datetime.now().isoformat(timespec="seconds"), "summary": {}, "records": []}
+    try:
+        if not _table_exists(conn, "activities"):
+            return {"generatedAt": datetime.now().isoformat(timespec="seconds"), "summary": {}, "records": []}
+        rows = _rows(
+            conn,
+            """
+            SELECT *
+            FROM activities
+            ORDER BY datetime(start_time) DESC
+            LIMIT 300
+            """,
+        )
+    finally:
+        conn.close()
+    records = []
+    for row in rows:
+        activity = {**row, "derived": _activity_derived(row)}
+        profile = _race_profile(activity)
+        if not profile["isRecordCandidate"]:
+            continue
+        route_limit = 1200 if profile["isRace"] else 360
+        route = _route_public_payload(_route_points(settings, activity, limit=route_limit))
+        if route.get("available"):
+            route["thumbnailUrl"] = _route_thumbnail_url(activity, "archive")
+        records.append({
+            "activityId": activity.get("activity_id"),
+            "name": activity.get("name"),
+            "sportType": activity.get("sport_type"),
+            "startTime": activity.get("start_time"),
+            "distanceKm": activity["derived"].get("distanceKm"),
+            "durationMin": activity["derived"].get("durationMin"),
+            "paceSecPerKm": activity["derived"].get("paceSecPerKm"),
+            "avgHr": activity.get("avg_hr"),
+            "maxHr": activity.get("max_hr"),
+            "elevationGainM": activity["derived"].get("elevationGainM"),
+            "profile": profile,
+            "route": route,
+        })
+        if len(records) >= limit:
+            break
+    by_category: dict[str, int] = defaultdict(int)
+    for record in records:
+        by_category[record["profile"]["category"]] += 1
+    best_half = min(
+        [item for item in records if item["profile"]["category"] == "half-marathon" and item.get("durationMin")],
+        key=lambda item: item.get("durationMin") or 999999,
+        default=None,
+    )
+    best_full = min(
+        [item for item in records if item["profile"]["category"] == "marathon" and item.get("durationMin")],
+        key=lambda item: item.get("durationMin") or 999999,
+        default=None,
+    )
+    longest = max(records, key=lambda item: item.get("distanceKm") or 0, default=None)
+    return {
+        "generatedAt": datetime.now().isoformat(timespec="seconds"),
+        "summary": {
+            "totalRecords": len(records),
+            "byCategory": dict(by_category),
+            "bestHalfMarathon": best_half,
+            "bestMarathon": best_full,
+            "longest": longest,
+        },
+        "records": records,
+    }
+
+
+def latest_activity_location_point(settings: Settings) -> dict[str, Any]:
+    conn = _connect(settings.activity_db_path)
+    if not conn:
+        return {"available": False, "reason": "activity database not found"}
+    try:
+        if not _table_exists(conn, "activities"):
+            return {"available": False, "reason": "activities table not found"}
+        rows = _rows(
+            conn,
+            """
+            SELECT *
+            FROM activities
+            ORDER BY datetime(start_time) DESC
+            LIMIT 20
+            """,
+        )
+    finally:
+        conn.close()
+    for row in rows:
+        route = _route_points(settings, row, limit=80)
+        points = route.get("points") or []
+        if points:
+            point = points[-1]
+            return {
+                "available": True,
+                "activityId": row.get("activity_id"),
+                "activityName": row.get("name"),
+                "startTime": row.get("start_time"),
+                "latitude": point.get("lat"),
+                "longitude": point.get("lon"),
+                "route": route,
+            }
+    return {"available": False, "reason": "recent activities have no route coordinates"}
+
+
 def long_range_context(settings: Settings, days: int = 120, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     owns_conn = conn is None
     conn = conn or _connect(settings.activity_db_path)
@@ -1505,7 +2471,7 @@ def _body_scale_payload(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def activity_detail_payload(settings: Settings, activity_id: str) -> dict[str, Any] | None:
+def activity_detail_payload(settings: Settings, activity_id: str, *, include_ai_advice: bool = True) -> dict[str, Any] | None:
     conn = _connect(settings.activity_db_path)
     if not conn:
         return None
@@ -1525,14 +2491,31 @@ def activity_detail_payload(settings: Settings, activity_id: str) -> dict[str, A
     fit_file = _activity_fit_file(settings, activity)
     if not laps and fit_file:
         laps = parse_fit_laps(fit_file, str(activity.get("activity_id") or activity_id))
+    visuals = _record_visual_payload(settings, activity)
+    route = _activity_route_payload(settings, activity, quality="detail")
+    detail_laps = [
+        {**lap, "derived": _activity_derived(lap)}
+        for lap in laps
+    ]
+    activity_with_derived = {**activity, "derived": _activity_derived(activity, laps)}
+    performance = _performance_analysis_payload(activity_with_derived, visuals, detail_laps)
+    latest_ai = latest_ai_analysis(settings) if include_ai_advice else {}
+    ai_advice = (latest_ai.get("activityPerformanceAdvice") or {}).get(str(activity_with_derived.get("activity_id") or ""))
+    if ai_advice:
+        performance["aiAdvice"] = ai_advice
+        if ai_advice.get("ok") is True and ai_advice.get("metricNotes"):
+            metric_notes = ai_advice.get("metricNotes") or {}
+            performance["metrics"] = [
+                {**metric, "aiNote": metric_notes.get(metric.get("label")) or metric.get("hint")}
+                for metric in performance.get("metrics") or []
+            ]
     return {
         "generatedAt": datetime.now().isoformat(timespec="seconds"),
-        "activity": {**activity, "derived": _activity_derived(activity, laps)},
-        "recordVisuals": _record_visual_payload(settings, activity),
-        "laps": [
-            {**lap, "derived": _activity_derived(lap)}
-            for lap in laps
-        ],
+        "activity": activity_with_derived,
+        "recordVisuals": visuals,
+        "route": route,
+        "performanceAnalysis": performance,
+        "laps": detail_laps,
         "files": {
             "fitAvailable": bool(fit_file),
             "fitFileName": fit_file.name if fit_file else None,
@@ -1575,7 +2558,7 @@ def activity_laps_csv(laps: list[dict[str, Any]]) -> str:
 
 
 def activity_download_archive(settings: Settings, activity_id: str) -> dict[str, Any] | None:
-    detail = activity_detail_payload(settings, activity_id)
+    detail = activity_detail_payload(settings, activity_id, include_ai_advice=False)
     if not detail:
         return None
     activity = detail["activity"]
@@ -1636,7 +2619,7 @@ def activity_bulk_download_archive(settings: Settings, limit: int = 200) -> dict
         included = 0
         fit_count = 0
         for activity_id in activity_ids:
-            detail = activity_detail_payload(settings, activity_id)
+            detail = activity_detail_payload(settings, activity_id, include_ai_advice=False)
             if not detail:
                 continue
             activity = detail["activity"]

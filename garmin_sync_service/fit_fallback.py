@@ -45,6 +45,27 @@ def _semicircles_to_degrees(value: Any) -> float | str:
     return round(parsed * (180.0 / 2147483648.0), 7)
 
 
+def _timestamp_seconds(value: Any) -> float | None:
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+    else:
+        raw = str(value or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = float(raw)
+        except ValueError:
+            try:
+                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                return None
+    if parsed > 10_000_000_000:
+        parsed = parsed / 1000.0
+    return parsed
+
+
 def parse_fit_laps(path: Path, activity_id: str) -> list[dict[str, Any]]:
     if not path.exists():
         return []
@@ -96,16 +117,19 @@ def parse_fit_record_rows(path: Path) -> tuple[list[dict[str, Any]], dict[str, A
     rows: list[dict[str, Any]] = []
     try:
         fit = _fitparse_file(path)
-        started_at: datetime | None = None
+        started_at: float | None = None
         for message in fit.get_messages("record"):
             timestamp = _value(message, "timestamp")
             if isinstance(timestamp, datetime):
                 if started_at is None:
-                    started_at = timestamp
-                elapsed_s: float | str = round((timestamp - started_at).total_seconds(), 1)
+                    started_at = timestamp.timestamp()
+                elapsed_s: float | str = round(timestamp.timestamp() - started_at, 1)
                 timestamp_value = timestamp.isoformat()
             else:
-                elapsed_s = ""
+                timestamp_s = _timestamp_seconds(timestamp)
+                if timestamp_s is not None and started_at is None:
+                    started_at = timestamp_s
+                elapsed_s = round(timestamp_s - started_at, 1) if timestamp_s is not None and started_at is not None else ""
                 timestamp_value = str(timestamp or "")
             distance_m = _num(_value(message, "distance"))
             speed_mps = _num(_value(message, "enhanced_speed") or _value(message, "speed"))
